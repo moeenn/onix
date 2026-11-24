@@ -92,7 +92,7 @@ impl NoteView {
         let restore_button = gtk::Button::builder()
             .label("Restore")
             .tooltip_text("Restore note")
-            .css_classes(["suggested-action"])
+            .css_classes(["suggested-action", "success-action"])
             .build();
         let purge_button = gtk::Button::builder()
             .label("Delete Permanently")
@@ -456,10 +456,12 @@ impl NoteView {
             .clipboard()
             .set_text(&self.note.borrow().detail);
         self.copy_button.set_icon_name("object-select-symbolic");
+        self.copy_button.add_css_class("copied");
         let button = self.copy_button.downgrade();
         glib::timeout_add_local_once(COPIED_FEEDBACK, move || {
             if let Some(button) = button.upgrade() {
                 button.set_icon_name(COPY_ICON);
+                button.remove_css_class("copied");
             }
         });
     }
@@ -576,7 +578,7 @@ impl NoteView {
 }
 
 /// Stops the checkboxes inside `widget` from being clicked or focused, without dimming them.
-fn disable_checkboxes(widget: &gtk::Widget) {
+pub(super) fn disable_checkboxes(widget: &gtk::Widget) {
     let mut child = widget.first_child();
     while let Some(current) = child {
         if current.is::<gtk::CheckButton>() {

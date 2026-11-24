@@ -128,6 +128,7 @@ impl DeletedProjectsPage {
             .build();
         button.set_cursor_from_name(Some("pointer"));
         pointer::set_on_menu_items(button.popover());
+        pointer::mark_destructive_menu_items(button.popover(), &["Delete Permanently"]);
 
         let restore = gio::SimpleAction::new("restore", None);
         restore.connect_activate(clone!(

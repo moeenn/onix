@@ -92,7 +92,7 @@ impl NoteEditor {
             trim_pasted_text_in_entry(&text);
         }
         let detail_heading = gtk::Label::builder()
-            .label("Details (Markdown)")
+            .label("Details")
             .xalign(0.0)
             .css_classes(["heading"])
             .build();

@@ -1,5 +1,5 @@
 //! Page with a table of a board's archived tickets, each with a menu for restoring it to the
-//! board or deleting it.
+//! board or deleting it. Clicking a ticket shows its preview, with the same options.
 
 use std::rc::{Rc, Weak};
 
@@ -9,7 +9,7 @@ use gtk::glib::{self, BoxedAnyObject, clone};
 
 use super::board::Board;
 use super::dialog::format_time;
-use super::pointer;
+use super::{pointer, ticket_preview};
 use crate::model::Ticket;
 
 pub struct ArchivedTicketsPage {
@@ -39,8 +39,18 @@ impl ArchivedTicketsPage {
             .model(&gtk::NoSelection::new(Some(tickets.clone())))
             .show_row_separators(true)
             .reorderable(false)
+            .single_click_activate(true)
             .css_classes(["data-table"])
             .build();
+        table.connect_activate(clone!(
+            #[strong]
+            this,
+            move |_, position| {
+                if let Some(page) = this.upgrade() {
+                    page.open_preview(position);
+                }
+            }
+        ));
         table.append_column(&label_column("ID", false, |t| format!("#{}", t.id)));
         table.append_column(&label_column("Title", true, |t| t.title.clone()));
         table.append_column(&label_column("Completed", false, |t| {
@@ -173,6 +183,40 @@ impl ArchivedTicketsPage {
         }
     }
 
+    /// Shows the ticket at `position` read-only, with buttons for deleting it or restoring
+    /// it to the board.
+    fn open_preview(self: &Rc<Self>, position: u32) {
+        let Some(ticket) = self.ticket_at(position) else {
+            return;
+        };
+        let (delete, restore) = (Rc::downgrade(self), Rc::downgrade(self));
+        let id = ticket.id;
+        ticket_preview::open(
+            &self.page,
+            &ticket,
+            "Delete",
+            move || {
+                if let Some(this) = delete.upgrade() {
+                    this.delete(id);
+                }
+            },
+            move || {
+                if let Some(this) = restore.upgrade() {
+                    this.restore(id);
+                }
+            },
+        );
+    }
+
+    fn ticket_at(&self, position: u32) -> Option<Ticket> {
+        let item = self
+            .tickets
+            .item(position)
+            .and_downcast::<BoxedAnyObject>()?;
+        let ticket = item.borrow::<Ticket>().clone();
+        Some(ticket)
+    }
+
     fn remove_row(&self, id: i64) {
         let position = (0..self.tickets.n_items()).find(|&i| {
             self.tickets
@@ -208,6 +252,8 @@ fn label_column(
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
+        // Clicking a row opens the ticket's preview.
+        label.set_cursor_from_name(Some("pointer"));
         item.set_child(Some(&label));
     });
     factory.connect_bind(move |_, item| {

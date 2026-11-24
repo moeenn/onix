@@ -19,3 +19,5 @@ $ ./target/release/onix
 // build and install for the current user (binary, launcher and icon).
 $ ./install.sh
 ```
+
+

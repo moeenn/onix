@@ -12,6 +12,7 @@ mod notes;
 mod pointer;
 mod project_dialog;
 mod projects;
+mod ticket_preview;
 
 use std::cell::RefCell;
 use std::rc::Rc;

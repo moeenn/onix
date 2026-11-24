@@ -1,5 +1,5 @@
 //! Page with a table of a board's deleted tickets, each with a menu for restoring it or
-//! deleting it permanently.
+//! deleting it permanently. Clicking a ticket shows its preview, with the same options.
 
 use std::rc::{Rc, Weak};
 
@@ -8,7 +8,7 @@ use gtk::gio;
 use gtk::glib::{self, BoxedAnyObject, clone};
 
 use super::board::Board;
-use super::pointer;
+use super::{pointer, ticket_preview};
 use crate::model::Ticket;
 
 pub struct DeletedTicketsPage {
@@ -38,8 +38,18 @@ impl DeletedTicketsPage {
             .model(&gtk::NoSelection::new(Some(tickets.clone())))
             .show_row_separators(true)
             .reorderable(false)
+            .single_click_activate(true)
             .css_classes(["data-table"])
             .build();
+        table.connect_activate(clone!(
+            #[strong]
+            this,
+            move |_, position| {
+                if let Some(page) = this.upgrade() {
+                    page.open_preview(position);
+                }
+            }
+        ));
         table.append_column(&label_column("ID", false, |t| format!("#{}", t.id)));
         table.append_column(&label_column("Title", true, |t| t.title.clone()));
         // `label` is the capitalized form ("In-Progress"), not the stored "in-progress".
@@ -208,6 +218,40 @@ impl DeletedTicketsPage {
         }
     }
 
+    /// Shows the ticket at `position` read-only, with buttons for restoring it or deleting it
+    /// permanently.
+    fn open_preview(self: &Rc<Self>, position: u32) {
+        let Some(ticket) = self.ticket_at(position) else {
+            return;
+        };
+        let (purge, restore) = (Rc::downgrade(self), Rc::downgrade(self));
+        let purged = ticket.clone();
+        ticket_preview::open(
+            &self.page,
+            &ticket,
+            "Delete Permanently",
+            move || {
+                if let Some(this) = purge.upgrade() {
+                    this.confirm_purge(&purged);
+                }
+            },
+            move || {
+                if let Some(this) = restore.upgrade() {
+                    this.restore(ticket.id);
+                }
+            },
+        );
+    }
+
+    fn ticket_at(&self, position: u32) -> Option<Ticket> {
+        let item = self
+            .tickets
+            .item(position)
+            .and_downcast::<BoxedAnyObject>()?;
+        let ticket = item.borrow::<Ticket>().clone();
+        Some(ticket)
+    }
+
     fn remove_row(&self, id: i64) {
         let position = (0..self.tickets.n_items()).find(|&i| {
             self.tickets
@@ -243,6 +287,8 @@ fn label_column(
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
+        // Clicking a row opens the ticket's preview.
+        label.set_cursor_from_name(Some("pointer"));
         item.set_child(Some(&label));
     });
     factory.connect_bind(move |_, item| {
@@ -283,6 +329,7 @@ fn actions_column(page: Weak<DeletedTicketsPage>) -> gtk::ColumnViewColumn {
             .build();
         button.set_cursor_from_name(Some("pointer"));
         pointer::set_on_menu_items(button.popover());
+        pointer::mark_destructive_menu_items(button.popover(), &["Delete Permanently"]);
 
         // Rows are recycled, so look up the ticket the row shows when an option is chosen.
         let restore = gio::SimpleAction::new("restore", None);

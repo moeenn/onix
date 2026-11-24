@@ -184,3 +184,14 @@ checkbutton.md-task check:checked {
 modelbutton.destructive-menu-item {
   color: @destructive_color;
 }
+
+/* Restore buttons, which bring something back rather than create or save it. */
+button.suggested-action.success-action {
+  background-color: @success_bg_color;
+  color: @success_fg_color;
+}
+
+/* The note's copy button while it shows the check mark after copying. */
+button.copied {
+  color: @success_color;
+}

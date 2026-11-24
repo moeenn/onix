@@ -18,6 +18,8 @@ const GAP_BETWEEN_BLOCKS: i32 = 10;
 const GAP_BETWEEN_ITEMS: i32 = 4;
 /// Space between a list marker and the item text.
 const GUTTER_SPACING: i32 = 8;
+/// Width of a tab in the rendered text, in characters. Pango's default is 8.
+const TAB_WIDTH_CHARS: usize = 4;
 
 pub fn build(markdown: &str, on_task_toggled: OnTaskToggled) -> gtk::Box {
     let root = vbox();
@@ -56,6 +58,15 @@ fn text_label(markup: &str) -> gtk::Label {
         .selectable(true)
         .build();
     label.set_markup(markup);
+    // Tab stops need the label's font, which is only known once it's styled.
+    label.connect_realize(|label| {
+        let (width, _) = label
+            .create_pango_layout(Some(&" ".repeat(TAB_WIDTH_CHARS)))
+            .pixel_size();
+        let mut tabs = gtk::pango::TabArray::new(1, true);
+        tabs.set_tab(0, gtk::pango::TabAlign::Left, width);
+        label.set_tabs(Some(&tabs));
+    });
     label
 }
 
