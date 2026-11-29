@@ -16,9 +16,9 @@ cargo build --release
 install -Dm755 target/release/onix "$BIN_DIR/onix"
 install -Dm644 "data/$APP_ID.svg" "$ICON_DIR/$APP_ID.svg"
 
-# The desktop file is named after the app ID so the desktop can match it, and its icon, to
-# the app's windows. It's executable because KDE Plasma won't launch it otherwise. Exec is an
-# absolute path so the launcher works even if ~/.local/bin isn't on PATH.
+# The launcher opens Onix in the default terminal. It's executable because KDE Plasma won't
+# launch it otherwise. Exec is an absolute path so the launcher works even if ~/.local/bin
+# isn't on PATH.
 mkdir -p "$APP_DIR"
 sed "s|^Exec=.*|Exec=$BIN_DIR/onix|" "data/$APP_ID.desktop" > "$APP_DIR/$APP_ID.desktop"
 chmod 755 "$APP_DIR/$APP_ID.desktop"

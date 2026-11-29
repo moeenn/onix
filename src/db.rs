@@ -159,9 +159,15 @@ impl FromSql for Status {
     }
 }
 
-/// `$XDG_CONFIG_HOME/onix/data.db`, normally `~/.config/onix/data.db`.
+/// `$XDG_CONFIG_HOME/onix/data.db`, normally `~/.config/onix/data.db`. Like GLib, a relative
+/// `XDG_CONFIG_HOME` is ignored, as the spec says.
 pub fn default_path() -> PathBuf {
-    gtk::glib::user_config_dir().join("onix").join("data.db")
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_else(|| PathBuf::from(".config"));
+    config.join("onix").join("data.db")
 }
 
 const TICKET_SELECT: &str = "SELECT id, title, details, status, created_at, updated_at,

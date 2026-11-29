@@ -1,348 +1,128 @@
-//! Grid of note cards with a search bar, and the note view and editor pushed on top of it.
+//! Table of notes, the table of deleted notes, and the page showing one note.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::ops::Range;
 
-use adw::prelude::*;
-use gtk::glib::{self, clone};
-use gtk::{gdk, gio};
+use chrono::{DateTime, Utc};
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style, Stylize};
+use ratatui::text::Line;
+use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, TableState};
 
-use super::deleted_notes::{self, DeletedNotesPage};
+use super::dialog::{Confirm, Menu, MenuItem};
 use super::note_editor::NoteEditor;
-use super::note_view::NoteView;
-use super::pointer;
-use crate::db::Store;
+use super::widgets::{
+    DIM, LineInput, Search, card, clamp, copy_to_clipboard, find_matches, format_time,
+    highlighted, inset, is_plain, render_status_page, truncate, wrap,
+};
+use super::{Action, Command, Ctx, Reply, View};
 use crate::model::Note;
 
-/// Tag of the notes page in the navigation view, for returning to it.
-pub const PAGE_TAG: &str = "notes";
-
-/// Matches the width of the columns on a project's board.
-const CARD_WIDTH: i32 = 400;
-const SEARCH_DEBOUNCE_MS: u32 = 250;
-/// How much of a note's detail its card shows.
+/// How much of a note's detail stands in for a missing title.
 const PREVIEW_CHARS: usize = 60;
+/// Width of the table's time column.
+const TIME_WIDTH: u16 = 20;
+/// The note page is at most this wide.
+const PAGE_WIDTH: u16 = 100;
+/// Width of the search box shown over a note.
+const SEARCH_WIDTH: u16 = 40;
 
-pub struct NotesPage {
-    store: Rc<RefCell<Store>>,
-    window: adw::ApplicationWindow,
-    toasts: adw::ToastOverlay,
-    page: adw::NavigationPage,
-    navigation: adw::NavigationView,
-    new_button: gtk::Button,
-    empty_new_button: gtk::Button,
-    search: gtk::SearchEntry,
-    /// Pushed on top of this page from the search bar's menu.
-    _deleted: Rc<DeletedNotesPage>,
-    /// Shows the "cards" grid, the "empty" status page, or "no-results" while searching.
-    content: gtk::Stack,
-    grid: gtk::FlowBox,
-    /// Card widgets in the grid's order, paired with the note they show.
-    entries: RefCell<Vec<(gtk::FlowBoxChild, Note)>>,
-    query: RefCell<String>,
-    /// Kept while pushed, so its handlers stay alive.
-    view: RefCell<Option<Rc<NoteView>>>,
-    /// Kept while pushed, so its handlers stay alive.
-    editor: RefCell<Option<Rc<NoteEditor>>>,
+fn confirm_delete(note: &Note) -> Box<Confirm> {
+    Confirm::new(
+        "Delete note?",
+        format!(
+            "“{}” can be restored from Deleted Notes.",
+            display_title(note)
+        ),
+        "Delete",
+        Command::DeleteNote(note.id),
+    )
 }
 
-impl NotesPage {
-    /// `window` and `toasts` belong to the main window, which the page is shown in. The page
-    /// adds itself and the deleted notes page to `navigation`.
-    pub fn new(
-        window: &adw::ApplicationWindow,
-        toasts: &adw::ToastOverlay,
-        navigation: &adw::NavigationView,
-        section_menu: &gtk::MenuButton,
-        store: Rc<RefCell<Store>>,
-    ) -> Rc<Self> {
-        let new_button = gtk::Button::builder()
-            .label("New Note")
-            .tooltip_text("Add a note (Ctrl+N)")
-            .css_classes(["suggested-action"])
-            .build();
-        new_button.set_cursor_from_name(Some("pointer"));
-        let header = adw::HeaderBar::new();
-        header.pack_start(section_menu);
-        header.pack_end(&new_button);
+fn confirm_purge(note: &Note) -> Box<Confirm> {
+    Confirm::new(
+        "Delete permanently?",
+        format!(
+            "“{}” will be erased. This can't be undone.",
+            display_title(note)
+        ),
+        "Delete Permanently",
+        Command::PurgeNote(note.id),
+    )
+}
 
-        // GtkSearchEntry emits `search-changed` only after `search-delay` ms without typing.
-        let search = gtk::SearchEntry::builder()
-            .placeholder_text("Press / to search notes")
-            .search_delay(SEARCH_DEBOUNCE_MS)
-            .hexpand(true)
-            .build();
-        let search_bar = gtk::Box::builder()
-            .margin_start(12)
-            .margin_end(12)
-            .margin_top(6)
-            .margin_bottom(6)
-            .build();
-        search_bar.append(&search);
+fn restore(id: i64, ctx: &mut Ctx) -> bool {
+    let result = ctx.store.restore_note(id);
+    ctx.report(result, "Note restored", "Could not restore note")
+        .is_some()
+}
 
-        let menu = gio::Menu::new();
-        let deleted_item = gio::MenuItem::new(Some("Deleted Notes"), None);
-        deleted_item.set_action_and_target_value(
-            Some("navigation.push"),
-            Some(&deleted_notes::PAGE_TAG.to_variant()),
-        );
-        menu.append_item(&deleted_item);
-        // A text label rather than an icon, so the button shows regardless of icon theme.
-        let menu_button = gtk::MenuButton::builder()
-            .child(&gtk::Label::new(Some("⋯")))
-            .menu_model(&menu)
-            .tooltip_text("More")
-            .margin_start(6)
-            .build();
-        menu_button.set_cursor_from_name(Some("pointer"));
-        pointer::set_on_menu_items(menu_button.popover());
-        pointer::mark_destructive_menu_items(menu_button.popover(), &["Deleted Notes"]);
-        search_bar.append(&menu_button);
-
-        let grid = card_grid();
-        grid.set_activate_on_single_click(true);
-        let grid_scroller = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vexpand(true)
-            .child(&grid)
-            .build();
-
-        let empty_new_button = gtk::Button::builder()
-            .label("New Note")
-            .halign(gtk::Align::Center)
-            .css_classes(["pill", "suggested-action"])
-            .build();
-        empty_new_button.set_cursor_from_name(Some("pointer"));
-        let empty = adw::StatusPage::builder()
-            .title("No Notes")
-            .description("Write a note to keep it here.")
-            .child(&empty_new_button)
-            .build();
-        let no_results = adw::StatusPage::builder()
-            .title("No Results")
-            .description("No notes match your search.")
-            .build();
-
-        let content = gtk::Stack::new();
-        content.add_named(&grid_scroller, Some("cards"));
-        content.add_named(&empty, Some("empty"));
-        content.add_named(&no_results, Some("no-results"));
-
-        let toolbar = adw::ToolbarView::new();
-        toolbar.add_top_bar(&header);
-        toolbar.add_top_bar(&search_bar);
-        toolbar.set_content(Some(&content));
-        let page = adw::NavigationPage::builder()
-            .title("Notes")
-            .tag(PAGE_TAG)
-            .child(&toolbar)
-            .build();
-
-        let deleted = DeletedNotesPage::new(toasts, navigation, Rc::clone(&store));
-        navigation.add(&page);
-        navigation.add(deleted.page());
-
-        let this = Rc::new(Self {
-            store,
-            window: window.clone(),
-            toasts: toasts.clone(),
-            page,
-            navigation: navigation.clone(),
-            new_button,
-            empty_new_button,
-            search,
-            _deleted: deleted,
-            content,
-            grid,
-            entries: RefCell::default(),
-            query: RefCell::default(),
-            view: RefCell::default(),
-            editor: RefCell::default(),
-        });
-        this.connect_signals();
-        this.refresh();
-        this
+/// Moves the selection with an arrow (or vi) key among `len` rows, returning whether `key`
+/// was one.
+fn move_selection(table: &mut TableState, key: &KeyEvent, len: usize) -> bool {
+    if !is_plain(key) {
+        return false;
     }
+    let last = len.saturating_sub(1);
+    let s = table.selected().unwrap_or(0);
+    let next = match key.code {
+        KeyCode::Up | KeyCode::Char('k') => s.saturating_sub(1),
+        KeyCode::Down | KeyCode::Char('j') => (s + 1).min(last),
+        KeyCode::Home => 0,
+        KeyCode::End => last,
+        _ => return false,
+    };
+    table.select((len > 0).then_some(next));
+    true
+}
 
-    fn connect_signals(self: &Rc<Self>) {
-        let this = Rc::clone(self);
-        self.new_button.connect_clicked(clone!(
-            #[weak]
-            this,
-            move |_| this.open_editor(None)
-        ));
-        self.empty_new_button.connect_clicked(clone!(
-            #[weak]
-            this,
-            move |_| this.open_editor(None)
-        ));
-        self.search.connect_search_changed(clone!(
-            #[weak]
-            this,
-            move |entry| {
-                *this.query.borrow_mut() = entry.text().trim().to_lowercase();
-                this.apply_filter();
-            }
-        ));
-        self.search.connect_stop_search(|entry| entry.set_text(""));
+/// Keeps the selection within `len` rows, such as after some were removed.
+fn clamp_selection(table: &mut TableState, len: usize) {
+    let selected = table.selected().unwrap_or(0).min(len.saturating_sub(1));
+    table.select((len > 0).then_some(selected));
+}
 
-        // Bubble phase, so a "/" typed into a text field still reaches that field first.
-        let shortcuts = gtk::ShortcutController::new();
-        shortcuts.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("slash"),
-            Some(gtk::CallbackAction::new(clone!(
-                #[weak]
-                this,
-                #[upgrade_or]
-                glib::Propagation::Proceed,
-                move |_, _| {
-                    this.focus_search();
-                    glib::Propagation::Stop
-                }
-            ))),
-        ));
-        shortcuts.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("<Control>n"),
-            Some(gtk::CallbackAction::new(clone!(
-                #[weak]
-                this,
-                #[upgrade_or]
-                glib::Propagation::Proceed,
-                move |_, _| {
-                    this.open_editor(None);
-                    glib::Propagation::Stop
-                }
-            ))),
-        ));
-        self.page.add_controller(shortcuts);
-        // Picks up notes restored on the deleted notes page.
-        self.page.connect_showing(clone!(
-            #[weak]
-            this,
-            move |_| this.refresh()
-        ));
-        self.grid.connect_child_activated(clone!(
-            #[weak]
-            this,
-            move |_, child| {
-                let note = usize::try_from(child.index())
-                    .ok()
-                    .and_then(|i| this.entries.borrow().get(i).map(|(_, n)| n.id));
-                if let Some(id) = note {
-                    this.open_note(id);
-                }
-            }
-        ));
-        self.grid.add_controller(delete_key_controller(clone!(
-            #[weak]
-            this,
-            move |index| this.confirm_delete_card(index)
-        )));
-        self.navigation.connect_popped(clone!(
-            #[weak]
-            this,
-            move |_, page| {
-                let editor_popped = this
-                    .editor
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|editor| editor.page() == page);
-                if editor_popped {
-                    this.editor.take();
-                }
-                let view_popped = this
-                    .view
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|view| view.page() == page);
-                if view_popped {
-                    this.view.take();
-                }
-            }
-        ));
-    }
+/// Draws a table of note titles, with `time_label` heading the times beside them.
+fn render_table<'a>(
+    frame: &mut Frame,
+    area: Rect,
+    notes: impl Iterator<Item = (&'a Note, DateTime<Utc>)>,
+    time_label: &str,
+    table: &mut TableState,
+) {
+    let title_width = area.width.saturating_sub(TIME_WIDTH + 2) as usize;
+    let rows = notes.map(|(note, time)| {
+        Row::new(vec![
+            Cell::from(truncate(&display_title(note), title_width)),
+            Cell::from(format_time(time).fg(DIM)),
+        ])
+    });
+    let widget = Table::new(rows, [Constraint::Fill(1), Constraint::Length(TIME_WIDTH)])
+        .header(Row::new(["Title", time_label]).bold().bottom_margin(1))
+        .column_spacing(2)
+        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    frame.render_stateful_widget(widget, area, table);
+}
 
-    pub fn page(&self) -> &adw::NavigationPage {
-        &self.page
-    }
+pub struct NotesScreen {
+    notes: Vec<Note>,
+    /// Indexes into `notes` of those the search shows.
+    shown: Vec<usize>,
+    table: TableState,
+    search: Search,
+}
 
-    pub fn navigation(&self) -> &adw::NavigationView {
-        &self.navigation
-    }
-
-    pub fn focus_search(&self) {
-        self.search.grab_focus();
-    }
-
-    pub fn toast(&self, message: &str) {
-        pointer::add_toast(&self.toasts, message);
-    }
-
-    /// Saves the open editor's unsaved changes, if any, such as before the window closes.
-    pub fn save_open_editor(&self) {
-        let editor = self.editor.borrow().clone();
-        if let Some(editor) = editor {
-            editor.save_on_leave();
-        }
-    }
-
-    pub fn load_note(&self, id: i64) -> Result<Note, String> {
-        self.store.borrow().get_note(id).map_err(|e| e.to_string())
-    }
-
-    /// Shows `id`'s note with its details rendered.
-    fn open_note(self: &Rc<Self>, id: i64) {
-        match self.load_note(id) {
-            Ok(note) => {
-                self.navigation.pop_to_page(&self.page);
-                let view = NoteView::new(self, note);
-                self.navigation.push(view.page());
-                *self.view.borrow_mut() = Some(view);
-            }
-            Err(e) => {
-                self.toast(&e);
-                self.refresh();
-            }
-        }
-    }
-
-    /// Shows the editor for `note`, or for a new note, on top of the note cards.
-    fn open_editor(self: &Rc<Self>, note: Option<Note>) {
-        self.navigation.pop_to_page(&self.page);
-        self.push_editor(note);
-    }
-
-    /// Shows the editor for `note`, or for a new note, on top of the visible page.
-    pub fn push_editor(self: &Rc<Self>, note: Option<Note>) {
-        let editor = NoteEditor::new(self, note);
-        self.navigation.push(editor.page());
-        *self.editor.borrow_mut() = Some(editor);
-    }
-
-    /// Reloads the cards from the database.
-    fn refresh(self: &Rc<Self>) {
-        let notes = match self.store.borrow().list_notes() {
-            Ok(notes) => notes,
-            Err(e) => {
-                self.toast(&format!("Could not load notes: {e}"));
-                return;
-            }
+impl NotesScreen {
+    pub fn new(ctx: &mut Ctx) -> Self {
+        let mut this = Self {
+            notes: Vec::new(),
+            shown: Vec::new(),
+            table: TableState::default().with_selected(Some(0)),
+            search: Search::default(),
         };
-        self.grid.remove_all();
-        let entries: Vec<(gtk::FlowBoxChild, Note)> = notes
-            .into_iter()
-            .map(|note| {
-                let child = gtk::FlowBoxChild::builder()
-                    .child(&self.build_card(&note))
-                    .build();
-                child.set_cursor_from_name(Some("pointer"));
-                child.update_property(&[gtk::accessible::Property::Label(&display_title(&note))]);
-                self.grid.append(&child);
-                (child, note)
-            })
-            .collect();
-        *self.entries.borrow_mut() = entries;
-        self.apply_filter();
+        this.refresh(ctx);
+        this
     }
 
     /// Case-insensitive substring match on the title or detail. `query` is already lowercased.
@@ -353,277 +133,567 @@ impl NotesPage {
             || note.detail.to_lowercase().contains(query)
     }
 
-    fn apply_filter(&self) {
-        let query = self.query.borrow();
-        let entries = self.entries.borrow();
-        let mut shown = 0;
-        for (child, note) in entries.iter() {
-            let visible = query.is_empty() || Self::matches(note, &query);
-            child.set_visible(visible);
-            shown += usize::from(visible);
+    /// Updates which notes the search shows, keeping `selected` selected if it's shown.
+    fn apply_filter(&mut self, selected: Option<i64>) {
+        let query = self.search.query();
+        self.shown = (0..self.notes.len())
+            .filter(|&i| query.is_empty() || Self::matches(&self.notes[i], &query))
+            .collect();
+        if let Some(index) =
+            selected.and_then(|id| self.shown.iter().position(|&i| self.notes[i].id == id))
+        {
+            self.table.select(Some(index));
         }
-        self.content.set_visible_child_name(if entries.is_empty() {
-            "empty"
-        } else if shown == 0 {
-            "no-results"
-        } else {
-            "cards"
+        clamp_selection(&mut self.table, self.shown.len());
+    }
+
+    fn selected(&self) -> Option<&Note> {
+        self.table
+            .selected()
+            .and_then(|s| self.shown.get(s))
+            .map(|&i| &self.notes[i])
+    }
+
+    fn menu(&mut self, item: MenuItem, ctx: &mut Ctx) -> Action {
+        match item {
+            MenuItem::Create => Action::Push(Box::new(NoteEditor::new(None))),
+            MenuItem::Find => {
+                self.search.start();
+                Action::None
+            }
+            MenuItem::Deleted | MenuItem::Archived => {
+                Action::Push(Box::new(DeletedNotes::new(ctx)))
+            }
+        }
+    }
+}
+
+impl View for NotesScreen {
+    fn title(&self) -> String {
+        "Notes".into()
+    }
+
+    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.search.active {
+            return vec![("⏎", "done"), ("Esc", "clear search")];
+        }
+        vec![
+            ("⏎", "open"),
+            ("c", "create"),
+            ("e", "edit"),
+            ("Del", "delete"),
+            ("f", "find"),
+            ("/", "actions"),
+        ]
+    }
+
+    fn typing(&self) -> bool {
+        self.search.active
+    }
+
+    fn render(&mut self, frame: &mut Frame, area: Rect) {
+        let searching = self.search.active || !self.search.query().is_empty();
+        let [search, content] = Layout::vertical([
+            Constraint::Length(if searching { 3 } else { 0 }),
+            Constraint::Fill(1),
+        ])
+        .areas(area);
+        if searching {
+            let count = format!("{}/{}", self.shown.len(), self.notes.len());
+            self.search
+                .render(frame, inset(search, 1), "Search notes", Some(count));
+        }
+        let content = inset(
+            Rect {
+                y: content.y + 1,
+                height: content.height.saturating_sub(1),
+                ..content
+            },
+            2,
+        );
+        if self.notes.is_empty() {
+            render_status_page(
+                frame,
+                content,
+                "No Notes",
+                "Write a note to keep it here. Press c to create one.",
+            );
+            return;
+        }
+        if self.shown.is_empty() {
+            render_status_page(frame, content, "No Results", "No notes match your search.");
+            return;
+        }
+        let notes = self.shown.iter().map(|&i| {
+            let note = &self.notes[i];
+            (note, note.updated_at)
         });
+        render_table(frame, content, notes, "Updated", &mut self.table);
     }
 
-    fn build_card(self: &Rc<Self>, note: &Note) -> gtk::Widget {
-        let this = Rc::clone(self);
-        let menu = gio::Menu::new();
-        menu.append(Some("Delete"), Some("note.delete"));
-        let delete = gio::SimpleAction::new("delete", None);
-        delete.connect_activate(clone!(
-            #[weak]
-            this,
-            #[strong]
+    fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Action {
+        if self.search.active {
+            let selected = self.selected().map(|n| n.id);
+            self.search.key(&key);
+            self.apply_filter(selected);
+            return Action::None;
+        }
+        if move_selection(&mut self.table, &key, self.shown.len()) || !is_plain(&key) {
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Enter => match self.selected() {
+                Some(note) => Action::Push(Box::new(NoteView::new(note.clone(), None))),
+                None => Action::None,
+            },
+            KeyCode::Char('e') => match self.selected() {
+                Some(note) => Action::Push(Box::new(NoteEditor::new(Some(note.clone())))),
+                None => Action::None,
+            },
+            KeyCode::Char('c') => self.menu(MenuItem::Create, ctx),
+            KeyCode::Char('f') => self.menu(MenuItem::Find, ctx),
+            KeyCode::Delete => match self.selected() {
+                Some(note) => Action::Open(confirm_delete(note)),
+                None => Action::None,
+            },
+            KeyCode::Char('/') => Action::Open(Menu::new(&[
+                (MenuItem::Create, "Create note"),
+                (MenuItem::Find, "Find notes"),
+                (MenuItem::Deleted, "Deleted notes"),
+            ])),
+            KeyCode::Esc => {
+                let selected = self.selected().map(|n| n.id);
+                if self.search.clear() {
+                    self.apply_filter(selected);
+                }
+                Action::None
+            }
+            _ => Action::None,
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        if self.search.active {
+            let selected = self.selected().map(|n| n.id);
+            self.search.paste(text);
+            self.apply_filter(selected);
+        }
+    }
+
+    fn reply(&mut self, reply: Reply, ctx: &mut Ctx) -> Action {
+        match reply {
+            Reply::Confirmed(command) => {
+                command.run(ctx);
+                Action::None
+            }
+            Reply::Menu(item) => self.menu(item, ctx),
+        }
+    }
+
+    fn refresh(&mut self, ctx: &mut Ctx) {
+        let selected = self.selected().map(|n| n.id);
+        match ctx.store.list_notes() {
+            Ok(notes) => {
+                self.notes = notes;
+                // The old indexes don't fit the new list.
+                self.shown.clear();
+            }
+            Err(e) => ctx.toast(format!("Could not load notes: {e}")),
+        }
+        self.apply_filter(selected);
+    }
+}
+
+/// Deleted notes, most recently deleted first, which can be restored or erased.
+pub struct DeletedNotes {
+    notes: Vec<(Note, DateTime<Utc>)>,
+    table: TableState,
+}
+
+impl DeletedNotes {
+    pub fn new(ctx: &mut Ctx) -> Self {
+        let mut this = Self {
+            notes: Vec::new(),
+            table: TableState::default().with_selected(Some(0)),
+        };
+        this.refresh(ctx);
+        this
+    }
+
+    fn selected(&self) -> Option<&(Note, DateTime<Utc>)> {
+        self.table.selected().and_then(|i| self.notes.get(i))
+    }
+}
+
+impl View for DeletedNotes {
+    fn title(&self) -> String {
+        "Deleted Notes".into()
+    }
+
+    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("⏎", "open"),
+            ("r", "restore"),
+            ("Del", "delete permanently"),
+            ("Esc", "back"),
+        ]
+    }
+
+    fn render(&mut self, frame: &mut Frame, area: Rect) {
+        let area = inset(
+            Rect {
+                y: area.y + 1,
+                height: area.height.saturating_sub(1),
+                ..area
+            },
+            2,
+        );
+        if self.notes.is_empty() {
+            render_status_page(
+                frame,
+                area,
+                "No Deleted Notes",
+                "Deleted notes show up here.",
+            );
+            return;
+        }
+        let notes = self.notes.iter().map(|(note, at)| (note, *at));
+        render_table(frame, area, notes, "Deleted", &mut self.table);
+    }
+
+    fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Action {
+        if move_selection(&mut self.table, &key, self.notes.len()) || !is_plain(&key) {
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Backspace => Action::Pop,
+            KeyCode::Enter => match self.selected() {
+                Some((note, deleted_at)) => {
+                    Action::Push(Box::new(NoteView::new(note.clone(), Some(*deleted_at))))
+                }
+                None => Action::None,
+            },
+            KeyCode::Char('r') => {
+                if let Some((note, _)) = self.selected() {
+                    restore(note.id, ctx);
+                }
+                Action::None
+            }
+            KeyCode::Delete => match self.selected() {
+                Some((note, _)) => Action::Open(confirm_purge(note)),
+                None => Action::None,
+            },
+            _ => Action::None,
+        }
+    }
+
+    fn refresh(&mut self, ctx: &mut Ctx) {
+        match ctx.store.list_deleted_notes() {
+            Ok(notes) => self.notes = notes,
+            Err(e) => ctx.toast(format!("Could not load notes: {e}")),
+        }
+        clamp_selection(&mut self.table, self.notes.len());
+    }
+}
+
+/// A note, read-only, from which it can be edited or deleted, or for a deleted note,
+/// restored.
+pub struct NoteView {
+    note: Note,
+    /// Set for a deleted note, in place of editing and deleting it.
+    deleted_at: Option<DateTime<Utc>>,
+    /// First row of the detail shown.
+    scroll: usize,
+    search: LineInput,
+    /// Whether keys go to the search box.
+    searching: bool,
+    /// Whether the search box is shown.
+    search_open: bool,
+    /// The selected match, an index into the detail's matches.
+    current: Option<usize>,
+    /// Width and height of the detail at the last render, for scrolling to matches.
+    body: (usize, usize),
+}
+
+impl NoteView {
+    pub fn new(note: Note, deleted_at: Option<DateTime<Utc>>) -> Self {
+        Self {
             note,
-            move |_, _| this.confirm_delete(&note, || {})
-        ));
-        let actions = gio::SimpleActionGroup::new();
-        actions.add_action(&delete);
-
-        let card = note_card(note, None, &menu);
-        card.add_css_class("activatable");
-        card.insert_action_group("note", Some(&actions));
-        card.upcast()
+            deleted_at,
+            scroll: 0,
+            search: LineInput::default(),
+            searching: false,
+            search_open: false,
+            current: None,
+            body: (80, 20),
+        }
     }
 
-    /// Asks before deleting the note of the card at `index`, then keeps the focus on the grid.
-    fn confirm_delete_card(self: &Rc<Self>, index: usize) {
-        let Some(note) = self.entries.borrow().get(index).map(|(_, n)| n.clone()) else {
+    fn matches(&self) -> Vec<Range<usize>> {
+        if self.search_open {
+            find_matches(&self.note.detail, self.search.text())
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Selects the next match after the current one, or the previous, wrapping around, and
+    /// scrolls to it.
+    fn select_match(&mut self, forward: bool) {
+        let matches = self.matches();
+        if matches.is_empty() {
+            self.current = None;
+            return;
+        }
+        let last = matches.len() - 1;
+        self.current = Some(match (self.current, forward) {
+            (None, true) => 0,
+            (None, false) => last,
+            (Some(i), true) => (i + 1) % matches.len(),
+            (Some(i), false) => i.checked_sub(1).unwrap_or(last),
+        });
+        self.scroll_to(matches[self.current.unwrap()].start);
+    }
+
+    /// Scrolls so that the row with byte `offset` of the detail is in view.
+    fn scroll_to(&mut self, offset: usize) {
+        let (width, height) = self.body;
+        let rows = wrap(&self.note.detail, width);
+        let Some(row) = rows.iter().position(|r| offset <= r.end) else {
             return;
         };
-        let weak = Rc::downgrade(self);
-        self.confirm_delete(&note, move || {
-            if let Some(this) = weak.upgrade() {
-                let cards: Vec<_> = this
-                    .entries
-                    .borrow()
-                    .iter()
-                    .map(|(c, _)| c.clone())
-                    .collect();
-                focus_card_near(&cards, index);
-            }
-        });
+        if row < self.scroll || row >= self.scroll + height {
+            self.scroll = row.saturating_sub(height / 3);
+        }
     }
 
-    /// Asks before deleting `note`, and calls `on_deleted` once it is.
-    pub fn confirm_delete(self: &Rc<Self>, note: &Note, on_deleted: impl Fn() + 'static) {
-        let alert = adw::AlertDialog::new(
-            Some("Delete note?"),
-            Some(&format!(
-                "“{}” can be restored from Deleted Notes.",
-                display_title(note)
-            )),
-        );
-        alert.add_responses(&[("cancel", "Cancel"), ("delete", "Delete")]);
-        alert.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
-        alert.set_default_response(Some("cancel"));
-        alert.set_close_response("cancel");
-        alert.connect_map(|alert| pointer::set_on_buttons(alert.upcast_ref()));
-        let this = Rc::clone(self);
-        let id = note.id;
-        // Check the id rather than connecting to the "delete" detail only, so no other
-        // response can ever trigger the deletion.
-        alert.connect_response(
-            None,
-            clone!(
-                #[weak]
-                this,
-                move |_, response| {
-                    if response == "delete" && this.delete_note(id) {
-                        on_deleted();
+    fn close_search(&mut self) {
+        self.search.clear();
+        self.searching = false;
+        self.search_open = false;
+        self.current = None;
+    }
+
+    fn copy(&self, ctx: &mut Ctx) {
+        match copy_to_clipboard(&self.note.detail) {
+            Ok(()) => ctx.toast("Note copied to clipboard"),
+            Err(e) => ctx.toast(format!("Could not copy note: {e}")),
+        }
+    }
+}
+
+impl View for NoteView {
+    fn title(&self) -> String {
+        if self.deleted_at.is_some() {
+            "Deleted Note".into()
+        } else {
+            "Note".into()
+        }
+    }
+
+    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.searching {
+            return vec![("⏎", "next match"), ("Esc", "close search")];
+        }
+        let mut hints = if self.deleted_at.is_some() {
+            vec![("r", "restore"), ("Del", "delete permanently")]
+        } else {
+            vec![("e", "edit"), ("Del", "delete")]
+        };
+        hints.extend([("y", "copy"), ("f", "find")]);
+        if self.search_open {
+            hints.push(("n/N", "next/previous match"));
+        }
+        hints.push(("Esc", "back"));
+        hints
+    }
+
+    fn typing(&self) -> bool {
+        self.searching
+    }
+
+    fn render(&mut self, frame: &mut Frame, area: Rect) {
+        let page = inset(clamp(area, PAGE_WIDTH), 2);
+        let page = Rect {
+            y: page.y + 1,
+            height: page.height.saturating_sub(1),
+            ..page
+        };
+        let width = page.width as usize;
+        let title = display_title(&self.note);
+        let mut lines: Vec<Line> = wrap(&title, width)
+            .into_iter()
+            .map(|r| Line::from(title[r].to_owned().bold()))
+            .collect();
+        let meta = match self.deleted_at {
+            Some(at) => format!("Deleted {}", format_time(at)),
+            None => format!("Updated {}", format_time(self.note.updated_at)),
+        };
+        lines.push(Line::from(meta.fg(DIM)));
+        lines.push(Line::from("─".repeat(width).fg(DIM)));
+        let header = lines.len() as u16 + 1;
+        frame.render_widget(Paragraph::new(lines), page);
+
+        let body = Rect {
+            y: page.y + header,
+            height: page.height.saturating_sub(header),
+            ..page
+        };
+        self.body = (width.max(1), (body.height as usize).max(1));
+        let detail = &self.note.detail;
+        if detail.trim().is_empty() {
+            frame.render_widget(Line::from("No details.".fg(DIM)), body);
+        } else {
+            let rows = wrap(detail, width);
+            self.scroll = self
+                .scroll
+                .min(rows.len().saturating_sub(body.height as usize));
+            let matches = self.matches();
+            let lines: Vec<Line> = rows
+                .into_iter()
+                .skip(self.scroll)
+                .take(body.height as usize)
+                .map(|r| highlighted(detail, r, &matches, self.current, Style::new()))
+                .collect();
+            frame.render_widget(Paragraph::new(lines), body);
+        }
+
+        if self.search_open {
+            let matches = self.matches().len();
+            let count = match (self.current, matches) {
+                _ if self.search.text().is_empty() => String::new(),
+                (_, 0) => "No matches".to_owned(),
+                (Some(i), n) => format!("{} of {n}", i + 1),
+                (None, 1) => "1 match".to_owned(),
+                (None, n) => format!("{n} matches"),
+            };
+            let width = SEARCH_WIDTH.min(area.width);
+            let box_area = Rect {
+                x: area.right().saturating_sub(width + 1),
+                y: area.y,
+                width,
+                height: 3,
+            };
+            frame.render_widget(Clear, box_area);
+            let block = card(self.searching)
+                .title(" Find in note ")
+                .title(Line::from(format!(" {count} ").fg(DIM)).right_aligned());
+            let inner = inset(block.inner(box_area), 1);
+            frame.render_widget(block, box_area);
+            self.search.render(frame, inner, self.searching, "Search");
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Action {
+        if self.searching {
+            match key.code {
+                KeyCode::Esc => self.close_search(),
+                KeyCode::Enter => self.select_match(true),
+                KeyCode::Down | KeyCode::Up | KeyCode::Tab => self.searching = false,
+                _ => {
+                    if self.search.key(&key) {
+                        // Restart from the first match, so typing more finds the earliest.
+                        self.current = None;
+                        self.select_match(true);
                     }
                 }
-            ),
-        );
-        alert.present(Some(&self.window));
-    }
-
-    /// Whether the note was deleted.
-    fn delete_note(self: &Rc<Self>, id: i64) -> bool {
-        let result = self.store.borrow_mut().delete_note(id);
-        let deleted = match result {
-            Ok(()) => {
-                self.toast("Note deleted");
-                true
             }
-            Err(e) => {
-                self.toast(&format!("Could not delete note: {e}"));
-                false
-            }
-        };
-        self.refresh();
-        deleted
-    }
-
-    pub fn create_note(self: &Rc<Self>, title: Option<&str>, detail: &str) -> Result<Note, String> {
-        let note = self
-            .store
-            .borrow_mut()
-            .create_note(title, detail)
-            .map_err(|e| e.to_string())?;
-        self.refresh();
-        Ok(note)
-    }
-
-    pub fn update_note(
-        self: &Rc<Self>,
-        id: i64,
-        title: Option<&str>,
-        detail: &str,
-    ) -> Result<Note, String> {
-        let result = self
-            .store
-            .borrow_mut()
-            .update_note(id, title, detail)
-            .map_err(|e| e.to_string());
-        // Also on failure, in case the note was deleted meanwhile.
-        self.refresh();
-        result
-    }
-}
-
-/// A grid of equally sized note cards.
-pub fn card_grid() -> gtk::FlowBox {
-    gtk::FlowBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .homogeneous(true)
-        .min_children_per_line(1)
-        .max_children_per_line(8)
-        .column_spacing(12)
-        .row_spacing(12)
-        .margin_start(18)
-        .margin_end(18)
-        .margin_top(18)
-        .margin_bottom(18)
-        .valign(gtk::Align::Start)
-        .css_classes(["note-grid"])
-        .build()
-}
-
-/// Calls `on_delete` with the index of the grid's focused card when Delete is pressed, with
-/// the focus on the card or on a button inside it.
-pub fn delete_key_controller(on_delete: impl Fn(usize) + 'static) -> gtk::EventControllerKey {
-    let keys = gtk::EventControllerKey::new();
-    keys.connect_key_pressed(move |keys, key, _, state| {
-        if !is_plain(state) || !matches!(key, gdk::Key::Delete | gdk::Key::KP_Delete) {
-            return glib::Propagation::Proceed;
+            return Action::None;
         }
-        let grid = keys.widget();
-        let index = grid
-            .as_ref()
-            .and_then(|grid| grid.root())
-            .and_then(|root| root.focus())
-            .and_then(|focus| focus.ancestor(gtk::FlowBoxChild::static_type()))
-            .filter(|child| child.parent() == grid)
-            .and_downcast::<gtk::FlowBoxChild>()
-            .and_then(|child| usize::try_from(child.index()).ok());
-        match index {
-            Some(index) => {
-                on_delete(index);
-                glib::Propagation::Stop
-            }
-            None => glib::Propagation::Proceed,
+        if !is_plain(&key) {
+            return Action::None;
         }
-    });
-    keys
-}
-
-/// The grid's cards, in order.
-pub fn grid_cards(grid: &gtk::FlowBox) -> Vec<gtk::FlowBoxChild> {
-    let mut cards = Vec::new();
-    let mut child = grid.first_child();
-    while let Some(current) = child {
-        child = current.next_sibling();
-        if let Ok(card) = current.downcast::<gtk::FlowBoxChild>() {
-            cards.push(card);
+        let page = self.body.1.saturating_sub(2).max(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Backspace if self.search_open => {
+                self.close_search();
+                Action::None
+            }
+            KeyCode::Esc | KeyCode::Backspace => Action::Pop,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.scroll = self.scroll.saturating_sub(1);
+                Action::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.scroll += 1;
+                Action::None
+            }
+            KeyCode::PageUp => {
+                self.scroll = self.scroll.saturating_sub(page);
+                Action::None
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                self.scroll += page;
+                Action::None
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.scroll = 0;
+                Action::None
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.scroll = usize::MAX;
+                Action::None
+            }
+            KeyCode::Char('f') => {
+                self.search_open = true;
+                self.searching = true;
+                Action::None
+            }
+            KeyCode::Char('n') => {
+                self.select_match(true);
+                Action::None
+            }
+            KeyCode::Char('N') => {
+                self.select_match(false);
+                Action::None
+            }
+            KeyCode::Char('y') => {
+                self.copy(ctx);
+                Action::None
+            }
+            KeyCode::Char('e') if self.deleted_at.is_none() => {
+                Action::Push(Box::new(NoteEditor::new(Some(self.note.clone()))))
+            }
+            KeyCode::Char('r') if self.deleted_at.is_some() => {
+                if restore(self.note.id, ctx) {
+                    Action::Pop
+                } else {
+                    Action::None
+                }
+            }
+            KeyCode::Delete if self.deleted_at.is_some() => Action::Open(confirm_purge(&self.note)),
+            KeyCode::Delete => Action::Open(confirm_delete(&self.note)),
+            _ => Action::None,
         }
     }
-    cards
-}
 
-/// Whether no modifier such as Ctrl or Shift is held. Caps Lock and Num Lock don't count.
-pub fn is_plain(state: gdk::ModifierType) -> bool {
-    !state.intersects(
-        gdk::ModifierType::SHIFT_MASK
-            | gdk::ModifierType::CONTROL_MASK
-            | gdk::ModifierType::ALT_MASK
-            | gdk::ModifierType::SUPER_MASK
-            | gdk::ModifierType::META_MASK,
-    )
-}
+    fn paste(&mut self, text: &str) {
+        if self.searching {
+            self.search.insert(text);
+            self.current = None;
+            self.select_match(true);
+        }
+    }
 
-/// Focuses the first visible card from `index` on, or else the last visible one before it,
-/// such as after the card at `index` was removed. Waits a turn, so a dialog closing meanwhile
-/// doesn't hand the focus back elsewhere.
-pub fn focus_card_near(cards: &[gtk::FlowBoxChild], index: usize) {
-    let after = cards.iter().skip(index).find(|c| c.is_visible());
-    let card = after.or_else(|| cards.iter().take(index).rev().find(|c| c.is_visible()));
-    if let Some(card) = card.cloned() {
-        glib::idle_add_local_once(move || {
-            card.grab_focus();
-        });
+    fn reply(&mut self, reply: Reply, ctx: &mut Ctx) -> Action {
+        match reply {
+            Reply::Confirmed(command) if command.run(ctx) => Action::Pop,
+            _ => Action::None,
+        }
+    }
+
+    /// Reads the note again, such as after it was edited.
+    fn refresh(&mut self, ctx: &mut Ctx) {
+        if self.deleted_at.is_some() {
+            return;
+        }
+        if let Ok(note) = ctx.store.get_note(self.note.id) {
+            self.note = note;
+        }
     }
 }
 
-/// A card with the note's title, sized like the project cards' names, a `meta` caption (if
-/// given), and a menu of `menu`'s options. Notes saved before titles were required show the
-/// start of their detail instead.
-pub fn note_card(note: &Note, meta: Option<&str>, menu: &gio::Menu) -> gtk::Box {
-    let text = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(4)
-        .hexpand(true)
-        .valign(gtk::Align::Center)
-        .build();
-    // A tiny max width lets the label wrap to the card instead of widening it.
-    let title = gtk::Label::builder()
-        .label(display_title(note))
-        .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .max_width_chars(1)
-        .xalign(0.0)
-        .css_classes(["title-4"])
-        .build();
-    text.append(&title);
-    if let Some(meta) = meta {
-        let meta = gtk::Label::builder()
-            .label(meta)
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .css_classes(["dim-label", "caption"])
-            .build();
-        text.append(&meta);
-    }
-
-    // A text label rather than an icon, so the button shows regardless of icon theme.
-    let menu_button = gtk::MenuButton::builder()
-        .child(&gtk::Label::new(Some("⋯")))
-        .menu_model(menu)
-        .tooltip_text("Note options")
-        .valign(gtk::Align::Center)
-        .css_classes(["flat"])
-        .build();
-    menu_button.set_cursor_from_name(Some("pointer"));
-    pointer::set_on_menu_items(menu_button.popover());
-    pointer::mark_destructive_menu_items(menu_button.popover(), &["Delete", "Delete Permanently"]);
-
-    let card = gtk::Box::builder()
-        .spacing(8)
-        .width_request(CARD_WIDTH)
-        .css_classes(["card", "note-card"])
-        .build();
-    card.append(&text);
-    card.append(&menu_button);
-    card
-}
-
-/// How a note is named in messages: its title, or the start of its detail.
+/// How a note is named: its title, or the start of its detail.
 pub fn display_title(note: &Note) -> String {
     match &note.title {
         Some(title) => title.clone(),
@@ -646,7 +716,7 @@ fn preview(detail: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{NotesPage, PREVIEW_CHARS, preview};
+    use super::{NotesScreen, PREVIEW_CHARS, preview};
     use crate::model::Note;
 
     #[test]
@@ -678,13 +748,13 @@ mod tests {
             detail: "Discuss the Q3 roadmap".into(),
             updated_at: chrono::Utc::now(),
         };
-        assert!(NotesPage::matches(&note, "meeting"));
-        assert!(NotesPage::matches(&note, "q3 road"));
-        assert!(!NotesPage::matches(&note, "budget"));
+        assert!(NotesScreen::matches(&note, "meeting"));
+        assert!(NotesScreen::matches(&note, "q3 road"));
+        assert!(!NotesScreen::matches(&note, "budget"));
         let untitled = Note {
             title: None,
             ..note
         };
-        assert!(!NotesPage::matches(&untitled, "meeting"));
+        assert!(!NotesScreen::matches(&untitled, "meeting"));
     }
 }

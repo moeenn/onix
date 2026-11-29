@@ -63,7 +63,9 @@ pub struct Ticket {
     pub updated_at: DateTime<Utc>,
     /// When the ticket was moved to Completed; `None` while it is in any other column.
     pub completed_at: Option<DateTime<Utc>>,
-    /// Set a while after completion, when the ticket leaves the board for the archive.
+    /// Set a while after completion, when the ticket leaves the board for the archive. The
+    /// archive is queried by it, but the UI doesn't show it.
+    #[allow(dead_code)]
     pub archived_at: Option<DateTime<Utc>>,
 }
 
@@ -72,7 +74,7 @@ pub struct Note {
     pub id: i64,
     /// `None` for untitled notes.
     pub title: Option<String>,
-    /// Markdown.
+    /// Plain text.
     pub detail: String,
     pub updated_at: DateTime<Utc>,
 }

@@ -1,281 +1,447 @@
-mod archived_tickets;
+//! Terminal interface: a stack of screens per section, with dialogs shown over them.
+
 mod board;
-mod code_spans;
-mod deleted_notes;
-mod deleted_projects;
-mod deleted_tickets;
 mod dialog;
-mod markdown_view;
 mod note_editor;
-mod note_view;
 mod notes;
-mod pointer;
-mod project_dialog;
 mod projects;
-mod ticket_preview;
+mod ticket;
+mod widgets;
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::io;
+use std::time::{Duration, Instant};
 
-use adw::prelude::*;
-use gtk::glib::{self, clone};
-use gtk::{gdk, gio};
+use ratatui::DefaultTerminal;
+use ratatui::Frame;
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Paragraph};
 
 use crate::db::Store;
-use crate::model::Project;
-use board::Board;
-use notes::NotesPage;
-use projects::ProjectsPage;
+use dialog::MenuItem;
+use widgets::{ACCENT, DESTRUCTIVE, DIM, is_ctrl, is_plain};
 
-/// Sections of the window: the name in the content stack, and the label in the section menu.
-const SECTIONS: [(&str, &str); 2] = [("projects", "Projects"), ("notes", "Notes")];
+/// How long a message stays in the footer.
+const TOAST_DURATION: Duration = Duration::from_secs(4);
+/// How often the screen is redrawn without input, so messages expire and autosave runs.
+const TICK: Duration = Duration::from_millis(250);
 
-pub fn build(app: &adw::Application, store: Store) {
-    load_css();
-    let shell = Shell::new(app, store);
-    shell.window.present();
-    // Don't start with a button focused, where a stray Enter would open a modal.
-    gtk::prelude::GtkWindowExt::set_focus(&shell.window, None::<&gtk::Widget>);
-
-    // Signal handlers only hold weak references, so the window owns the shell until it is
-    // destroyed; otherwise the shell would be dropped here and every handler would no-op.
-    let keep_alive = RefCell::new(Some(Rc::clone(&shell)));
-    shell.window.connect_destroy(move |_| {
-        keep_alive.take();
-    });
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Projects,
+    Notes,
 }
 
-fn load_css() {
-    let provider = gtk::CssProvider::new();
-    provider.load_from_string(include_str!("style.css"));
-    if let Some(display) = gdk::Display::default() {
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-        // Dialogs open and close instantly. libadwaita has no per-dialog switch, only this
-        // app-wide setting, so it also turns off toast and view-switch transitions.
-        gtk::Settings::for_display(&display).set_gtk_enable_animations(false);
+impl Section {
+    const ALL: [Section; 2] = [Section::Projects, Section::Notes];
+
+    fn label(self) -> &'static str {
+        match self {
+            Section::Projects => "Projects",
+            Section::Notes => "Notes",
+        }
+    }
+
+    fn root(self, ctx: &mut Ctx) -> Box<dyn View> {
+        match self {
+            Section::Projects => Box::new(projects::ProjectsScreen::new(ctx)),
+            Section::Notes => Box::new(notes::NotesScreen::new(ctx)),
+        }
     }
 }
 
-/// Window action that switches to the section named by its string parameter.
-const SECTION_ACTION: &str = "section";
-
-/// The main window: the selected section's content, switched with each page's section menu.
-struct Shell {
-    window: adw::ApplicationWindow,
-    store: Rc<RefCell<Store>>,
-    toasts: adw::ToastOverlay,
-    sections: gtk::Stack,
-    /// The projects page, with a project's board pushed on top of it while one is open.
-    navigation: adw::NavigationView,
-    projects: Rc<ProjectsPage>,
-    board: RefCell<Option<Rc<Board>>>,
-    /// The notes page, with a note's editor or the deleted notes pushed on top of it.
-    notes_navigation: adw::NavigationView,
-    notes: Rc<NotesPage>,
+/// What screens and dialogs act on.
+pub struct Ctx<'a> {
+    pub store: &'a mut Store,
+    /// Set by anything that changes the database, so the open screens reload.
+    pub changed: bool,
+    pub toast: Option<(String, Instant)>,
 }
 
-impl Shell {
-    fn new(app: &adw::Application, store: Store) -> Rc<Self> {
-        let window = adw::ApplicationWindow::builder()
-            .application(app)
-            .title("Onix")
-            .default_width(1500)
-            .default_height(900)
-            .width_request(600)
-            .height_request(400)
-            .build();
-        let store = Rc::new(RefCell::new(store));
-        let toasts = adw::ToastOverlay::new();
+impl Ctx<'_> {
+    pub fn toast(&mut self, message: impl Into<String>) {
+        self.toast = Some((message.into(), Instant::now()));
+    }
 
-        let navigation = adw::NavigationView::new();
-        let sections = gtk::Stack::new();
+    /// Reports the outcome of a change to the database: `done` on success, or the error.
+    pub fn report<T>(
+        &mut self,
+        result: crate::db::Result<T>,
+        done: &str,
+        failed: &str,
+    ) -> Option<T> {
+        self.changed = true;
+        match result {
+            Ok(value) => {
+                if !done.is_empty() {
+                    self.toast(done);
+                }
+                Some(value)
+            }
+            Err(e) => {
+                self.toast(format!("{failed}: {e}"));
+                None
+            }
+        }
+    }
+}
 
-        let notes_navigation = adw::NavigationView::new();
-        let notes = NotesPage::new(
-            &window,
-            &toasts,
-            &notes_navigation,
-            &section_menu(SECTIONS[1].1),
-            Rc::clone(&store),
-        );
+/// A change confirmed in a dialog, handed to whatever is below the dialog to carry out.
+#[derive(Clone, Copy)]
+pub enum Command {
+    DeleteProject(i64),
+    PurgeProject(i64),
+    DeleteTicket(i64),
+    PurgeTicket(i64),
+    DeleteNote(i64),
+    PurgeNote(i64),
+    /// Drop unsaved edits in the ticket dialog.
+    Discard,
+}
 
-        sections.add_named(&navigation, Some(SECTIONS[0].0));
-        sections.add_named(&notes_navigation, Some(SECTIONS[1].0));
-        toasts.set_child(Some(&sections));
-        window.set_content(Some(&toasts));
+impl Command {
+    /// Carries out the change, returning whether it succeeded.
+    pub fn run(self, ctx: &mut Ctx) -> bool {
+        let result = match self {
+            Command::DeleteProject(id) => ctx.store.delete_project(id),
+            Command::PurgeProject(id) => ctx.store.purge_project(id),
+            Command::DeleteTicket(id) => ctx.store.delete_ticket(id),
+            Command::PurgeTicket(id) => ctx.store.purge_ticket(id),
+            Command::DeleteNote(id) => ctx.store.delete_note(id),
+            Command::PurgeNote(id) => ctx.store.purge_note(id),
+            Command::Discard => return true,
+        };
+        let (done, failed) = match self {
+            Command::DeleteProject(_) => ("Project deleted", "Could not delete project"),
+            Command::PurgeProject(_) => ("Project deleted permanently", "Could not delete project"),
+            Command::DeleteTicket(_) => ("Ticket deleted", "Could not delete ticket"),
+            Command::PurgeTicket(_) => ("Ticket deleted permanently", "Could not delete ticket"),
+            Command::DeleteNote(_) => ("Note deleted", "Could not delete note"),
+            Command::PurgeNote(_) => ("Note deleted permanently", "Could not delete note"),
+            Command::Discard => unreachable!(),
+        };
+        ctx.report(result, done, failed).is_some()
+    }
+}
 
-        let shell = Rc::new_cyclic(|weak: &std::rc::Weak<Self>| {
-            let weak = weak.clone();
-            let projects = ProjectsPage::new(
-                &window,
-                &toasts,
-                &navigation,
-                &section_menu(SECTIONS[0].1),
-                Rc::clone(&store),
-                move |project| {
-                    if let Some(shell) = weak.upgrade() {
-                        shell.open_board(project);
+/// What a dialog hands back to what is below it as it closes.
+pub enum Reply {
+    Confirmed(Command),
+    Menu(MenuItem),
+}
+
+/// What a screen asks of the app after a key.
+pub enum Action {
+    None,
+    Push(Box<dyn View>),
+    Pop,
+    Open(Box<dyn Dialog>),
+}
+
+/// What a dialog asks of the app after a key.
+pub enum DialogAction {
+    Keep,
+    Close,
+    /// Shows another dialog on top.
+    Open(Box<dyn Dialog>),
+    /// Closes, handing the reply to what is below.
+    Reply(Reply),
+}
+
+/// A full-window screen.
+pub trait View {
+    /// Shown in the middle of the header.
+    fn title(&self) -> String;
+    /// Keys to show in the footer, as (key, what it does).
+    fn hints(&self) -> Vec<(&'static str, &'static str)>;
+    fn render(&mut self, frame: &mut Frame, area: Rect);
+    fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Action;
+    fn paste(&mut self, _text: &str) {}
+    /// Whether keys go to a text field, so that plain keys like `q` aren't shortcuts.
+    fn typing(&self) -> bool {
+        false
+    }
+    fn reply(&mut self, reply: Reply, ctx: &mut Ctx) -> Action {
+        if let Reply::Confirmed(command) = reply {
+            command.run(ctx);
+        }
+        Action::None
+    }
+    /// Reloads from the database, after something changed it.
+    fn refresh(&mut self, _ctx: &mut Ctx) {}
+    /// Called on every turn of the event loop.
+    fn tick(&mut self, _ctx: &mut Ctx) {}
+    /// Called as the screen is closed, or the app quits.
+    fn leave(&mut self, _ctx: &mut Ctx) {}
+}
+
+/// A box shown over the screens, which takes all keys until it closes.
+pub trait Dialog {
+    fn render(&mut self, frame: &mut Frame, area: Rect);
+    fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> DialogAction;
+    fn paste(&mut self, _text: &str) {}
+    fn reply(&mut self, _reply: Reply, _ctx: &mut Ctx) -> DialogAction {
+        DialogAction::Keep
+    }
+}
+
+struct App {
+    store: Store,
+    toast: Option<(String, Instant)>,
+    ui: Ui,
+}
+
+/// Everything shown, apart from the store it shows.
+struct Ui {
+    section: Section,
+    /// The section's root screen, then the screens opened on top of it.
+    screens: Vec<Box<dyn View>>,
+    dialogs: Vec<Box<dyn Dialog>>,
+    quit: bool,
+}
+
+pub fn run(store: Store) -> io::Result<()> {
+    let mut terminal = ratatui::init();
+    execute!(io::stdout(), EnableBracketedPaste)?;
+    let result = App::new(store).run(&mut terminal);
+    let _ = execute!(io::stdout(), DisableBracketedPaste);
+    ratatui::restore();
+    result
+}
+
+impl App {
+    fn new(store: Store) -> Self {
+        let mut app = Self {
+            store,
+            toast: None,
+            ui: Ui {
+                section: Section::Projects,
+                screens: Vec::new(),
+                dialogs: Vec::new(),
+                quit: false,
+            },
+        };
+        app.with_ctx(|ui, ctx| ui.screens.push(Section::Projects.root(ctx)));
+        app
+    }
+
+    fn run(mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        while !self.ui.quit {
+            if self
+                .toast
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() > TOAST_DURATION)
+            {
+                self.toast = None;
+            }
+            terminal.draw(|frame| {
+                self.ui
+                    .render(frame, self.toast.as_ref().map(|(m, _)| m.as_str()))
+            })?;
+            if event::poll(TICK)? {
+                match event::read()? {
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        self.with_ctx(|ui, ctx| ui.key(key, ctx));
                     }
-                },
-            );
-            Self {
-                window,
-                store,
-                toasts,
-                sections,
-                navigation,
-                projects,
-                board: RefCell::default(),
-                notes_navigation,
-                notes,
+                    Event::Paste(text) => self.ui.paste(&text),
+                    _ => {}
+                }
+            }
+            self.with_ctx(|ui, ctx| {
+                if let Some(top) = ui.screens.last_mut() {
+                    top.tick(ctx);
+                }
+            });
+        }
+        self.with_ctx(|ui, ctx| {
+            while let Some(mut screen) = ui.screens.pop() {
+                screen.leave(ctx);
             }
         });
-        shell.connect_signals();
-        shell
+        Ok(())
     }
 
-    fn connect_signals(self: &Rc<Self>) {
-        let shell = Rc::clone(self);
-
-        let section = gio::SimpleAction::new_stateful(
-            SECTION_ACTION,
-            Some(glib::VariantTy::STRING),
-            &SECTIONS[0].0.to_variant(),
-        );
-        section.connect_activate(clone!(
-            #[weak]
-            shell,
-            move |action, parameter| {
-                let Some(name) = parameter.and_then(|p| p.str()).and_then(|p| {
-                    SECTIONS
-                        .iter()
-                        .map(|(name, _)| name)
-                        .find(|name| **name == p)
-                }) else {
-                    return;
-                };
-                action.set_state(&name.to_variant());
-                shell.sections.set_visible_child_name(name);
-                // Clicking "Projects" from a board goes back to the project cards.
-                if *name == SECTIONS[0].0 {
-                    shell.navigation.pop_to_tag(projects::PAGE_TAG);
-                }
-                // Likewise "Notes" from a note's editor, which saves the note.
-                if *name == SECTIONS[1].0 {
-                    shell.notes_navigation.pop_to_tag(notes::PAGE_TAG);
-                }
+    /// Runs `f` with a context, then reloads every screen if it changed the database.
+    fn with_ctx<T>(&mut self, f: impl FnOnce(&mut Ui, &mut Ctx) -> T) -> T {
+        let mut ctx = Ctx {
+            store: &mut self.store,
+            changed: false,
+            toast: self.toast.take(),
+        };
+        let value = f(&mut self.ui, &mut ctx);
+        if ctx.changed {
+            ctx.changed = false;
+            for screen in &mut self.ui.screens {
+                screen.refresh(&mut ctx);
             }
-        ));
-        self.window.add_action(&section);
-
-        self.navigation.connect_popped(clone!(
-            #[weak]
-            shell,
-            move |_, page| {
-                let popped = shell
-                    .board
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|board| board.page() == page);
-                if popped {
-                    shell.board.take();
-                }
-            }
-        ));
-
-        let focus_search = gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("<Control>f"),
-            Some(gtk::CallbackAction::new(clone!(
-                #[weak]
-                shell,
-                #[upgrade_or]
-                glib::Propagation::Proceed,
-                move |_, _| {
-                    if shell.window.visible_dialog().is_some() {
-                        return glib::Propagation::Proceed;
-                    }
-                    if let Some(board) = shell.visible_board() {
-                        board.focus_search();
-                        return glib::Propagation::Stop;
-                    }
-                    if shell.notes_page_visible() {
-                        shell.notes.focus_search();
-                        return glib::Propagation::Stop;
-                    }
-                    glib::Propagation::Proceed
-                }
-            ))),
-        );
-        let shortcuts = gtk::ShortcutController::new();
-        shortcuts.add_shortcut(focus_search);
-        self.window.add_controller(shortcuts);
-
-        // Autosave only runs every few seconds; keep what was typed since.
-        self.window.connect_close_request(clone!(
-            #[weak]
-            shell,
-            #[upgrade_or]
-            glib::Propagation::Proceed,
-            move |_| {
-                shell.notes.save_open_editor();
-                glib::Propagation::Proceed
-            }
-        ));
-    }
-
-    /// Shows the board of `project` on top of the project cards.
-    fn open_board(&self, project: Project) {
-        self.navigation.pop_to_page(self.projects.page());
-        let board = Board::new(
-            &self.window,
-            &self.toasts,
-            &self.navigation,
-            &section_menu(SECTIONS[0].1),
-            Rc::clone(&self.store),
-            project,
-        );
-        self.navigation.push(board.page());
-        *self.board.borrow_mut() = Some(board);
-    }
-
-    /// The open board, if it is what the window currently shows.
-    fn visible_board(&self) -> Option<Rc<Board>> {
-        let board = self.board.borrow().clone()?;
-        let shown = self.sections.visible_child_name().as_deref() == Some(SECTIONS[0].0)
-            && self.navigation.visible_page().as_ref() == Some(board.page());
-        shown.then_some(board)
-    }
-
-    /// Whether the window shows the note cards.
-    fn notes_page_visible(&self) -> bool {
-        self.sections.visible_child_name().as_deref() == Some(SECTIONS[1].0)
-            && self.notes_navigation.visible_page().as_ref() == Some(self.notes.page())
+        }
+        self.toast = ctx.toast;
+        value
     }
 }
 
-/// A header bar drop-down that switches between the window's sections, labeled with
-/// `label`, the section of the page it is on. Every content page gets its own.
-fn section_menu(label: &str) -> gtk::MenuButton {
-    let menu = gio::Menu::new();
-    for (name, label) in SECTIONS {
-        let item = gio::MenuItem::new(Some(label), None);
-        item.set_action_and_target_value(
-            Some(&format!("win.{SECTION_ACTION}")),
-            Some(&name.to_variant()),
-        );
-        menu.append_item(&item);
+impl Ui {
+    fn key(&mut self, key: KeyEvent, ctx: &mut Ctx) {
+        if is_ctrl(&key, 'c') || is_ctrl(&key, 'q') {
+            self.quit = true;
+            return;
+        }
+        if let Some(dialog) = self.dialogs.last_mut() {
+            let action = dialog.key(key, ctx);
+            self.dialog_action(action, ctx);
+            return;
+        }
+        let typing = self.screens.last().is_some_and(|s| s.typing());
+        if !typing && is_plain(&key) {
+            match key.code {
+                KeyCode::Char('q') => {
+                    self.quit = true;
+                    return;
+                }
+                KeyCode::Tab => {
+                    let next = match self.section {
+                        Section::Projects => Section::Notes,
+                        Section::Notes => Section::Projects,
+                    };
+                    self.switch_section(next, ctx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let action = self.screens.last_mut().unwrap().key(key, ctx);
+        self.action(action, ctx);
     }
-    let button = gtk::MenuButton::builder()
-        .label(label)
-        .always_show_arrow(true)
-        .menu_model(&menu)
-        .tooltip_text("Switch Section")
-        .build();
-    button.set_cursor_from_name(Some("pointer"));
-    pointer::set_on_menu_items(button.popover());
-    button
+
+    fn paste(&mut self, text: &str) {
+        let text = widgets::clean_paste(text);
+        match self.dialogs.last_mut() {
+            Some(dialog) => dialog.paste(&text),
+            None => {
+                if let Some(screen) = self.screens.last_mut() {
+                    screen.paste(&text);
+                }
+            }
+        }
+    }
+
+    fn action(&mut self, action: Action, ctx: &mut Ctx) {
+        match action {
+            Action::None => {}
+            Action::Push(screen) => self.screens.push(screen),
+            Action::Pop => {
+                if self.screens.len() > 1
+                    && let Some(mut screen) = self.screens.pop()
+                {
+                    screen.leave(ctx);
+                    // What it changed isn't always flagged, such as an autosaved note.
+                    ctx.changed = true;
+                }
+            }
+            Action::Open(dialog) => self.dialogs.push(dialog),
+        }
+    }
+
+    fn dialog_action(&mut self, action: DialogAction, ctx: &mut Ctx) {
+        match action {
+            DialogAction::Keep => {}
+            DialogAction::Close => {
+                self.dialogs.pop();
+            }
+            DialogAction::Open(dialog) => self.dialogs.push(dialog),
+            DialogAction::Reply(reply) => {
+                self.dialogs.pop();
+                match self.dialogs.last_mut() {
+                    Some(dialog) => {
+                        let action = dialog.reply(reply, ctx);
+                        self.dialog_action(action, ctx);
+                    }
+                    None => {
+                        let action = self.screens.last_mut().unwrap().reply(reply, ctx);
+                        self.action(action, ctx);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Shows the root screen of `section`, closing the screens open in the current one.
+    fn switch_section(&mut self, section: Section, ctx: &mut Ctx) {
+        while let Some(mut screen) = self.screens.pop() {
+            screen.leave(ctx);
+        }
+        self.section = section;
+        self.screens.push(section.root(ctx));
+    }
+
+    fn render(&mut self, frame: &mut Frame, toast: Option<&str>) {
+        let [header, content, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
+        let screen = self.screens.last_mut().unwrap();
+        let title = screen.title();
+        let hints = screen.hints();
+        screen.render(frame, content);
+        for dialog in &mut self.dialogs {
+            dialog.render(frame, content);
+        }
+        self.render_header(frame, header, &title);
+        render_footer(frame, footer, toast, &hints);
+    }
+
+    /// The section tabs on the left, like the section menu, and the screen's title.
+    fn render_header(&self, frame: &mut Frame, area: Rect, title: &str) {
+        frame.render_widget(Clear, area);
+        let mut tabs = Vec::new();
+        for section in Section::ALL {
+            let style = if section == self.section {
+                Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::new().fg(DIM)
+            };
+            tabs.push(Span::styled(format!(" {} ", section.label()), style));
+        }
+        let tabs = Line::from(tabs);
+        let tabs_width = tabs.width() as u16;
+        frame.render_widget(Paragraph::new(tabs), area);
+        let title = widgets::truncate(
+            title,
+            area.width.saturating_sub(2 * tabs_width + 2) as usize,
+        );
+        frame.render_widget(Line::from(title.bold()).centered(), area);
+        frame.render_widget(
+            Line::from(vec!["Tab".fg(ACCENT), " section ".fg(DIM)]).right_aligned(),
+            area,
+        );
+    }
+}
+
+fn render_footer(frame: &mut Frame, area: Rect, toast: Option<&str>, hints: &[(&str, &str)]) {
+    if let Some(message) = toast {
+        let error = message.starts_with("Could not") || message.contains("needs");
+        let style = if error {
+            Style::new().fg(Color::White).bg(DESTRUCTIVE)
+        } else {
+            Style::new().fg(Color::Black).bg(Color::Gray)
+        };
+        frame.render_widget(Span::styled(format!(" {message} "), style), area);
+        return;
+    }
+    let mut spans = Vec::new();
+    for (key, what) in hints.iter().chain(&[("q", "quit")]) {
+        if !spans.is_empty() {
+            spans.push(Span::styled(" · ", Style::new().fg(DIM)));
+        }
+        spans.push(Span::styled(*key, Style::new().fg(ACCENT)));
+        spans.push(Span::styled(format!(" {what}"), Style::new().fg(DIM)));
+    }
+    frame.render_widget(Line::from(spans), widgets::inset(area, 1));
 }
