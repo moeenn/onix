@@ -4,25 +4,34 @@ use chrono::Utc;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, BorderType, Cell, Row, Table, TableState, Widget};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Cell, Paragraph, Row, Table, TableState, Widget,
+};
 
 use super::dialog::{Menu, MenuItem};
 use super::ticket::{TicketDialog, TicketMode};
 use super::widgets::{
-    ACCENT, DIM, Search, format_time, inset, is_plain, render_card, render_status_page,
+    ACCENT, CARD_WIDTH, DIM, Search, format_time, inset, is_plain, render_status_page,
     status_color, truncate, wrap_short,
 };
 use super::{Action, Ctx, Reply, View};
 use crate::model::{Project, Status, Ticket};
 
-/// Columns are at least this wide; when the window is narrower than all of them, the board
-/// scrolls sideways.
-const COLUMN_MIN_WIDTH: u16 = 36;
 /// Rows of a ticket card, with its border: up to two lines of title.
 const CARD_HEIGHT: u16 = 4;
+
+/// Draws a ticket card, its outline highlighted while `selected`.
+fn render_ticket_card(buf: &mut Buffer, area: Rect, selected: bool, lines: Vec<Line>) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(if selected { ACCENT } else { DIM }));
+    let inner = block.inner(area);
+    block.render(area, buf);
+    Paragraph::new(lines).render(inset(inner, 1), buf);
+}
 
 struct Column {
     status: Status,
@@ -226,8 +235,9 @@ impl Board {
         } else {
             format!(" {} ", column.tickets.len())
         };
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
+        // A header with the status and count, over a rule marking the selected column.
+        let block = Block::new()
+            .borders(Borders::BOTTOM)
             .border_style(Style::new().fg(if selected_column { ACCENT } else { DIM }))
             .title(
                 Line::from(format!(" {} ", column.status.label())).style(
@@ -237,8 +247,13 @@ impl Board {
                 ),
             )
             .title(Line::from(count.fg(DIM)).right_aligned());
-        let inner = inset(block.inner(area), 1);
-        block.render(area, buf);
+        let header = Rect { height: 2, ..area };
+        block.render(header, buf);
+        let inner = Rect {
+            y: area.y + 3,
+            height: area.height.saturating_sub(4),
+            ..area
+        };
 
         let visible = (inner.height / CARD_HEIGHT).max(1) as usize;
         if selected_column {
@@ -273,12 +288,12 @@ impl Board {
                 .into_iter()
                 .map(|row| Line::styled(row, style))
                 .collect();
-            render_card(buf, card, selected, lines);
+            render_ticket_card(buf, card, selected, lines);
         }
         if column.scroll > 0 {
             Line::from("▲".fg(DIM)).centered().render(
                 Rect {
-                    y: area.y,
+                    y: area.y + 2,
                     height: 1,
                     ..area
                 },
@@ -336,15 +351,17 @@ impl View for Board {
         }
 
         let board = inset(board, 1);
-        let fit = (board.width / COLUMN_MIN_WIDTH).clamp(1, self.columns.len() as u16) as usize;
+        let fit =
+            ((board.width + 1) / (CARD_WIDTH + 1)).clamp(1, self.columns.len() as u16) as usize;
         if self.column < self.first_column {
             self.first_column = self.column;
         } else if self.column >= self.first_column + fit {
             self.first_column = self.column + 1 - fit;
         }
         self.first_column = self.first_column.min(self.columns.len() - fit);
-        let areas = Layout::horizontal(vec![Constraint::Fill(1); fit])
+        let areas = Layout::horizontal(vec![Constraint::Length(CARD_WIDTH); fit])
             .spacing(1)
+            .flex(Flex::Start)
             .split(board);
         for (n, area) in areas.iter().enumerate() {
             self.render_column(self.first_column + n, *area, frame.buffer_mut());

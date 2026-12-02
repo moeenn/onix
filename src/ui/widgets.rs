@@ -452,8 +452,8 @@ pub fn highlighted<'a>(
 
 /// Gap between cards in a grid, in columns.
 const GRID_GAP: u16 = 2;
-/// Cards in a grid are at least this wide, in columns.
-const GRID_CARD_MIN: u16 = 32;
+/// Width of a kanban column, and of a card in a grid, so the two match.
+pub const CARD_WIDTH: u16 = 47;
 
 /// A grid of equally sized cards with one selected, filling its width with as many columns
 /// as fit.
@@ -507,9 +507,9 @@ impl Grid {
         mut draw: impl FnMut(usize, bool, Rect, &mut Buffer),
     ) {
         let area = inset(area, 1);
-        let columns = ((area.width + GRID_GAP) / (GRID_CARD_MIN + GRID_GAP)).max(1);
+        let columns = ((area.width + GRID_GAP) / (CARD_WIDTH + GRID_GAP)).max(1);
         self.columns = columns as usize;
-        let width = (area.width.saturating_sub(GRID_GAP * (columns - 1))) / columns;
+        let width = CARD_WIDTH.min(area.width);
         let row_height = height + 1;
         let visible_rows = (area.height / row_height).max(1) as usize;
         let row = self.selected / self.columns;

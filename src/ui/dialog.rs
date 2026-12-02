@@ -169,33 +169,34 @@ impl Menu {
 
 impl Dialog for Menu {
     fn render(&mut self, frame: &mut Frame, area: Rect) {
-        let inner = modal(frame, area, 36, self.items.len() as u16 + 4, "Actions");
-        let lines: Vec<Line> = self
-            .items
-            .iter()
-            .enumerate()
-            .map(|(i, (item, label))| {
-                let mut style = Style::new();
-                if *item == MenuItem::Deleted {
-                    style = style.fg(DESTRUCTIVE);
-                }
-                let mut line = Line::from(vec![
-                    Span::styled(format!(" {} ", item.key()), Style::new().fg(ACCENT)),
-                    Span::styled(format!(" {label}"), style),
-                ]);
-                if i == self.selected {
-                    line = line.style(Style::new().add_modifier(Modifier::REVERSED));
-                }
-                line
-            })
-            .collect();
-        frame.render_widget(
-            Paragraph::new(lines),
-            Rect {
-                y: inner.y + 1,
-                ..inner
-            },
-        );
+        let inner = modal(frame, area, 72, self.items.len() as u16 + 4, "Actions");
+        for (i, (item, label)) in self.items.iter().enumerate() {
+            let selected = i == self.selected;
+            let mut style = Style::new();
+            if *item == MenuItem::Deleted {
+                style = style.fg(DESTRUCTIVE);
+            }
+            // The selected row is highlighted across the whole box, padding included.
+            let row = Rect {
+                x: inner.x - 1,
+                y: inner.y + 1 + i as u16,
+                width: inner.width + 2,
+                height: 1,
+            };
+            if row.bottom() > inner.bottom() {
+                break;
+            }
+            let line = Line::from(vec![
+                Span::raw(" "),
+                Span::styled(format!(" {} ", item.key()), Style::new().fg(ACCENT)),
+                Span::styled(format!(" {label}"), style),
+            ]);
+            let mut paragraph = Paragraph::new(line);
+            if selected {
+                paragraph = paragraph.style(Style::new().add_modifier(Modifier::REVERSED));
+            }
+            frame.render_widget(paragraph, row);
+        }
     }
 
     fn key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> DialogAction {
