@@ -156,9 +156,10 @@ impl TicketDialog {
             .bottom_margin(12)
             .left_margin(12)
             .right_margin(12)
-            // Extra space between lines, and between wrapped rows of one line.
-            .pixels_below_lines(4)
-            .pixels_inside_wrap(2)
+            // Extra space between lines, and between wrapped rows of one line. Set here rather
+            // than with CSS `line-height`, which the text view clips glyphs with when redrawing.
+            .pixels_below_lines(11)
+            .pixels_inside_wrap(9)
             .accepts_tab(true)
             .css_classes(["ticket-editor"])
             .build();

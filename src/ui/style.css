@@ -103,7 +103,6 @@ dialog.alert .response-area > button {
 .ticket-editor {
   font-family: monospace;
   font-size: 11.5pt;
-  line-height: 1.45;
 }
 
 /* The details editor sits in a `.card`, like the boxed title row; let its colors through
