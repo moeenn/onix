@@ -77,7 +77,7 @@ impl NotesPage {
             .build();
         new_button.set_cursor_from_name(Some("pointer"));
         let header = adw::HeaderBar::new();
-        header.pack_end(&new_button);
+        header.pack_start(&new_button);
 
         // GtkSearchEntry emits `search-changed` only after `search-delay` ms without typing.
         let search = gtk::SearchEntry::builder()

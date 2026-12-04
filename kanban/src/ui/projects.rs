@@ -4,12 +4,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::gio;
 use gtk::glib::{self, clone};
+use gtk::{gdk, gio};
 
 use super::deleted_projects::{self, DeletedProjectsPage};
-use super::notes::{delete_key_controller, focus_card_near, grid_cards};
-use super::{board, pointer, project_dialog};
+use super::{board, is_plain, pointer, project_dialog};
 use crate::db::Store;
 use crate::model::Project;
 
@@ -41,7 +40,6 @@ impl ProjectsPage {
         window: &adw::ApplicationWindow,
         toasts: &adw::ToastOverlay,
         navigation: &adw::NavigationView,
-        section_menu: &gtk::MenuButton,
         store: Rc<RefCell<Store>>,
         on_open: impl Fn(Project) + 'static,
     ) -> Rc<Self> {
@@ -64,8 +62,7 @@ impl ProjectsPage {
         pointer::set_on_menu_items(new_button.popover());
         pointer::mark_destructive_menu_items(new_button.popover(), &["Deleted Projects"]);
         let header = adw::HeaderBar::new();
-        header.pack_start(section_menu);
-        header.pack_end(&new_button);
+        header.pack_start(&new_button);
 
         let grid = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
@@ -365,5 +362,59 @@ impl ProjectsPage {
         // Also on failure, in case the project was deleted meanwhile.
         self.refresh();
         result
+    }
+}
+
+/// Calls `on_delete` with the index of the grid's focused card when Delete is pressed, with
+/// the focus on the card or on a button inside it.
+fn delete_key_controller(on_delete: impl Fn(usize) + 'static) -> gtk::EventControllerKey {
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(move |keys, key, _, state| {
+        if !is_plain(state) || !matches!(key, gdk::Key::Delete | gdk::Key::KP_Delete) {
+            return glib::Propagation::Proceed;
+        }
+        let grid = keys.widget();
+        let index = grid
+            .as_ref()
+            .and_then(|grid| grid.root())
+            .and_then(|root| root.focus())
+            .and_then(|focus| focus.ancestor(gtk::FlowBoxChild::static_type()))
+            .filter(|child| child.parent() == grid)
+            .and_downcast::<gtk::FlowBoxChild>()
+            .and_then(|child| usize::try_from(child.index()).ok());
+        match index {
+            Some(index) => {
+                on_delete(index);
+                glib::Propagation::Stop
+            }
+            None => glib::Propagation::Proceed,
+        }
+    });
+    keys
+}
+
+/// The grid's cards, in order.
+fn grid_cards(grid: &gtk::FlowBox) -> Vec<gtk::FlowBoxChild> {
+    let mut cards = Vec::new();
+    let mut child = grid.first_child();
+    while let Some(current) = child {
+        child = current.next_sibling();
+        if let Ok(card) = current.downcast::<gtk::FlowBoxChild>() {
+            cards.push(card);
+        }
+    }
+    cards
+}
+
+/// Focuses the first visible card from `index` on, or else the last visible one before it,
+/// such as after the card at `index` was removed. Waits a turn, so a dialog closing meanwhile
+/// doesn't hand the focus back elsewhere.
+fn focus_card_near(cards: &[gtk::FlowBoxChild], index: usize) {
+    let after = cards.iter().skip(index).find(|c| c.is_visible());
+    let card = after.or_else(|| cards.iter().take(index).rev().find(|c| c.is_visible()));
+    if let Some(card) = card.cloned() {
+        glib::idle_add_local_once(move || {
+            card.grab_focus();
+        });
     }
 }

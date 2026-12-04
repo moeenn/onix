@@ -162,26 +162,6 @@ checkbutton.md-task check:checked {
   padding: 6px 6px 6px 16px;
 }
 
-.note-grid > flowboxchild {
-  padding: 0;
-  border-radius: 6px;
-}
-
-/* More room above and below than `.project-card`, as the cards may also hold tags. */
-.note-card {
-  padding: 12px 6px 12px 16px;
-}
-
-.note-card-tags > flowboxchild {
-  padding: 0;
-}
-
-/* Floats over the note, so it gets a shadow to stand apart from the text below. */
-.note-search {
-  padding: 6px 10px 6px 6px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
-}
-
 /* Menu options that delete something; see `pointer::mark_destructive_menu_items`. */
 modelbutton.destructive-menu-item {
   color: @destructive_color;
@@ -191,85 +171,4 @@ modelbutton.destructive-menu-item {
 button.suggested-action.success-action {
   background-color: @success_bg_color;
   color: @success_fg_color;
-}
-
-/* The note's copy button while it shows the check mark after copying. */
-button.copied {
-  color: @success_color;
-}
-
-/* The note editor's tags field; the entry inside sits in line with the chips. */
-.tag-input {
-  padding: 6px 8px;
-}
-
-.tag-input > flowbox > flowboxchild {
-  padding: 0;
-}
-
-.tag-chip {
-  padding: 0 2px 0 10px;
-  border-radius: 999px;
-  background-color: alpha(@accent_bg_color, 0.18);
-}
-
-button.tag-chip-remove {
-  min-width: 22px;
-  min-height: 22px;
-  padding: 0;
-}
-
-button.tag-chip-remove:hover {
-  border-radius: 999px;
-  background-color: @destructive_bg_color;
-  color: white;
-}
-
-/* The entry has no frame, but would still show a focus outline inside the field's own. */
-.tag-input entry,
-.tag-input entry:focus-within {
-  outline: none;
-  box-shadow: none;
-  border: none;
-}
-
-/* Tags on the note's view, styled like the editor's chips without the remove button. */
-.tag-badge {
-  padding: 2px 10px;
-  border-radius: 999px;
-  background-color: alpha(@accent_bg_color, 0.18);
-}
-
-/* No padding around the list, so the menu is exactly as wide as the tag entry. */
-.tag-menu-popover > contents {
-  padding: 0;
-}
-
-.tag-menu > row {
-  padding: 6px 12px;
-}
-
-.tag-sidebar {
-  background-color: @sidebar_bg_color;
-}
-
-/* The two lines of the sidebar toggle's icon. */
-.sidebar-icon-bar {
-  min-width: 14px;
-  min-height: 2px;
-  border-radius: 1px;
-  background-color: currentColor;
-}
-
-.tag-sidebar .tag-check {
-  opacity: 0;
-}
-
-.tag-sidebar row.selected-tag {
-  background-color: alpha(@accent_bg_color, 0.2);
-}
-
-.tag-sidebar row.selected-tag .tag-check {
-  opacity: 1;
-  color: @accent_color;
 }

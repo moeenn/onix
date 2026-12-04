@@ -10,8 +10,7 @@ use gtk::{gdk, gio, graphene};
 use super::archived_tickets::ArchivedTicketsPage;
 use super::deleted_tickets::DeletedTicketsPage;
 use super::dialog::{self, Target};
-use super::notes::is_plain;
-use super::{pointer, projects};
+use super::{is_plain, pointer, projects};
 use chrono::Utc;
 
 use crate::db::Store;
@@ -147,13 +146,17 @@ impl Board {
         window: &adw::ApplicationWindow,
         toasts: &adw::ToastOverlay,
         navigation: &adw::NavigationView,
-        section_menu: &gtk::MenuButton,
         store: Rc<RefCell<Store>>,
         project: Project,
     ) -> Rc<Self> {
-        // The section menu's "Projects" entry leads back, so it takes the back button's place.
+        // Stands in for the header bar's own back button, which can't pop this page.
+        let projects_button = gtk::Button::builder()
+            .icon_name("go-previous-symbolic")
+            .tooltip_text("Back to Projects")
+            .build();
+        projects_button.set_cursor_from_name(Some("pointer"));
         let header = adw::HeaderBar::builder().show_back_button(false).build();
-        header.pack_start(section_menu);
+        header.pack_start(&projects_button);
 
         // GtkSearchEntry emits `search-changed` only after `search-delay` ms without typing.
         let search = gtk::SearchEntry::builder()
@@ -208,8 +211,8 @@ impl Board {
         toolbar.add_top_bar(&header);
         toolbar.add_top_bar(&search_bar);
         toolbar.set_content(Some(&board_scroller));
-        // Not poppable by swipe gestures, Escape or the mouse's back button; the section
-        // menu's "Projects" entry still pops it programmatically.
+        // Not poppable by swipe gestures, Escape or the mouse's back button; the back button
+        // still pops it programmatically.
         let page = adw::NavigationPage::builder()
             .title(&project.name)
             .can_pop(false)
@@ -232,6 +235,13 @@ impl Board {
             dragging: Cell::new(None),
             indicator: RefCell::new(None),
         });
+        projects_button.connect_clicked(clone!(
+            #[weak]
+            board,
+            move |_| {
+                board.navigation.pop_to_tag(projects::PAGE_TAG);
+            }
+        ));
         board.connect_signals();
         board.refresh();
         board

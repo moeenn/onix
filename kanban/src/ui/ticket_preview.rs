@@ -7,7 +7,6 @@ use std::rc::Rc;
 use adw::prelude::*;
 
 use super::dialog::format_time;
-use super::note_view::disable_checkboxes;
 use super::{markdown_view, pointer};
 use crate::model::Ticket;
 
@@ -130,4 +129,19 @@ pub fn open(
     restore_button.grab_focus();
     title_label.select_region(0, 0);
     pointer::set_on_buttons(dialog.upcast_ref());
+}
+
+/// Stops the checkboxes inside `widget` from being clicked or focused, without dimming them.
+fn disable_checkboxes(widget: &gtk::Widget) {
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        if current.is::<gtk::CheckButton>() {
+            current.set_can_target(false);
+            current.set_focusable(false);
+            current.set_cursor(None);
+        } else {
+            disable_checkboxes(&current);
+        }
+        child = current.next_sibling();
+    }
 }
