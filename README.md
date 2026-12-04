@@ -20,5 +20,3 @@ $ ./target/release/onix
 $ ./install.sh
 ```
 
-### Todo
-

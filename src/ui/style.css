@@ -169,7 +169,7 @@ checkbutton.md-task check:checked {
 
 /* More room above and below than `.project-card`, as the cards may also hold tags. */
 .note-card {
-  padding: 14px 6px 14px 16px;
+  padding: 12px 6px 12px 16px;
 }
 
 .note-card-tags > flowboxchild {
@@ -251,6 +251,14 @@ button.tag-chip-remove:hover {
 
 .tag-sidebar {
   background-color: @sidebar_bg_color;
+}
+
+/* The two lines of the sidebar toggle's icon. */
+.sidebar-icon-bar {
+  min-width: 14px;
+  min-height: 2px;
+  border-radius: 1px;
+  background-color: currentColor;
 }
 
 .tag-sidebar .tag-check {

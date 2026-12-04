@@ -20,13 +20,14 @@ use crate::model::{Note, Tag};
 /// Tag of the notes page in the navigation view, for returning to it.
 pub const PAGE_TAG: &str = "notes";
 
-/// Matches the width of the columns on a project's board.
-const CARD_WIDTH: i32 = 400;
+/// The narrowest a note card gets. Cards stretch to fill each row, and a second column fits
+/// once the grid is twice this wide plus the spacing between cards.
+const CARD_WIDTH: i32 = 226;
 const SEARCH_DEBOUNCE_MS: u32 = 250;
 /// How much of a note's detail its card shows.
 const PREVIEW_CHARS: usize = 60;
 /// How wide a note card's title grows, in characters, before wrapping to leave room for tags.
-const TITLE_WIDTH_CHARS: i32 = 24;
+const TITLE_WIDTH_CHARS: i32 = 18;
 const SIDEBAR_WIDTH: i32 = 275;
 
 pub struct NotesPage {
@@ -38,6 +39,8 @@ pub struct NotesPage {
     new_button: gtk::Button,
     empty_new_button: gtk::Button,
     search: gtk::SearchEntry,
+    /// Shows the tag sidebar while active.
+    sidebar_button: gtk::ToggleButton,
     new_tag_button: gtk::Button,
     tag_list: gtk::ListBox,
     /// Sidebar rows in the list's order, paired with the tag they show.
@@ -90,6 +93,31 @@ impl NotesPage {
             .margin_top(6)
             .margin_bottom(6)
             .build();
+        // Two bars drawn in CSS rather than an icon, so the button shows regardless of icon theme.
+        let sidebar_icon = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .valign(gtk::Align::Center)
+            .halign(gtk::Align::Center)
+            .build();
+        sidebar_icon.append(
+            &gtk::Box::builder()
+                .css_classes(["sidebar-icon-bar"])
+                .build(),
+        );
+        sidebar_icon.append(
+            &gtk::Box::builder()
+                .css_classes(["sidebar-icon-bar"])
+                .build(),
+        );
+        let sidebar_button = gtk::ToggleButton::builder()
+            .child(&sidebar_icon)
+            .active(true)
+            .tooltip_text("Toggle sidebar (Ctrl+B)")
+            .margin_end(6)
+            .build();
+        sidebar_button.set_cursor_from_name(Some("pointer"));
+        search_bar.append(&sidebar_button);
         search_bar.append(&search);
 
         let menu = gio::Menu::new();
@@ -110,6 +138,10 @@ impl NotesPage {
         pointer::set_on_menu_items(menu_button.popover());
         pointer::mark_destructive_menu_items(menu_button.popover(), &["Deleted Notes"]);
         search_bar.append(&menu_button);
+        // The buttons on either side of the search entry match in width.
+        let button_widths = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+        button_widths.add_widget(&sidebar_button);
+        button_widths.add_widget(&menu_button);
 
         let grid = card_grid();
         grid.set_activate_on_single_click(true);
@@ -172,14 +204,26 @@ impl NotesPage {
             .build();
         sidebar.append(&new_tag_button);
         sidebar.append(&tag_scroller);
+        let separator = gtk::Separator::new(gtk::Orientation::Vertical);
+        sidebar_button
+            .bind_property("active", &sidebar, "visible")
+            .sync_create()
+            .build();
+        sidebar_button
+            .bind_property("active", &separator, "visible")
+            .sync_create()
+            .build();
+        // The search bar sits above the cards only, so the sidebar runs up to the header.
+        let main = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        main.append(&search_bar);
+        main.append(&content);
         let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         body.append(&sidebar);
-        body.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-        body.append(&content);
+        body.append(&separator);
+        body.append(&main);
 
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
-        toolbar.add_top_bar(&search_bar);
         toolbar.set_content(Some(&body));
         let page = adw::NavigationPage::builder()
             .title("Notes")
@@ -200,6 +244,7 @@ impl NotesPage {
             new_button,
             empty_new_button,
             search,
+            sidebar_button,
             new_tag_button,
             tag_list,
             tags: RefCell::default(),
@@ -273,6 +318,20 @@ impl NotesPage {
                 glib::Propagation::Proceed,
                 move |_, _| {
                     this.open_editor(None);
+                    glib::Propagation::Stop
+                }
+            ))),
+        ));
+        shortcuts.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("<Control>b"),
+            Some(gtk::CallbackAction::new(clone!(
+                #[weak]
+                this,
+                #[upgrade_or]
+                glib::Propagation::Proceed,
+                move |_, _| {
+                    let button = &this.sidebar_button;
+                    button.set_active(!button.is_active());
                     glib::Propagation::Stop
                 }
             ))),
