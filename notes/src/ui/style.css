@@ -1,0 +1,194 @@
+/* Tighter corners than stock libadwaita (9–18px). Only `--window-radius` is a variable;
+   the rest are fixed in the theme, so the widgets this app uses are overridden directly. */
+:root {
+  --window-radius: 8px;
+}
+
+button,
+entry,
+spinbutton,
+toast {
+  border-radius: 5px;
+}
+
+.card,
+frame,
+list.boxed-list,
+list.boxed-list > row,
+popover > contents {
+  border-radius: 6px;
+}
+
+floating-sheet > sheet,
+dialog-host > dialog.alert sheet {
+  border-radius: 8px;
+}
+
+dialog.alert .response-area > button {
+  border-radius: 5px;
+}
+
+.note-editor {
+  font-family: monospace;
+  font-size: 11.5pt;
+}
+
+/* The note editor sits in a `.card`, like the boxed title row; let its colors through
+   and show the same focus outline as the row. */
+.note-editor,
+.note-editor > text {
+  background-color: transparent;
+}
+
+.details-card:focus-within {
+  outline: 2px solid alpha(@accent_color, 0.5);
+  outline-offset: -2px;
+}
+
+.note-preview {
+  font-size: 12.5pt;
+  line-height: 1.25;
+}
+
+.md-code {
+  background-color: alpha(currentColor, 0.07);
+  border-radius: 5px;
+  padding: 8px 10px;
+}
+
+.md-quote {
+  border-left: 3px solid alpha(currentColor, 0.25);
+  padding-left: 12px;
+  color: alpha(currentColor, 0.8);
+}
+
+.md-list-marker {
+  color: alpha(currentColor, 0.75);
+}
+
+checkbutton.md-task {
+  padding: 0;
+}
+
+checkbutton.md-task check {
+  min-width: 14px;
+  min-height: 14px;
+  margin: 0;
+}
+
+checkbutton.md-task check:checked {
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
+}
+
+.note-grid > flowboxchild {
+  padding: 0;
+  border-radius: 6px;
+}
+
+/* Room above and below for the tags the cards may hold. */
+.note-card {
+  padding: 12px 6px 12px 16px;
+}
+
+.note-card-tags > flowboxchild {
+  padding: 0;
+}
+
+/* Floats over the note, so it gets a shadow to stand apart from the text below. */
+.note-search {
+  padding: 6px 10px 6px 6px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
+/* Menu options that delete something; see `pointer::mark_destructive_menu_items`. */
+modelbutton.destructive-menu-item {
+  color: @destructive_color;
+}
+
+/* Restore buttons, which bring something back rather than create or save it. */
+button.suggested-action.success-action {
+  background-color: @success_bg_color;
+  color: @success_fg_color;
+}
+
+/* The note's copy button while it shows the check mark after copying. */
+button.copied {
+  color: @success_color;
+}
+
+/* The note editor's tags field; the entry inside sits in line with the chips. */
+.tag-input {
+  padding: 6px 8px;
+}
+
+.tag-input > flowbox > flowboxchild {
+  padding: 0;
+}
+
+.tag-chip {
+  padding: 0 2px 0 10px;
+  border-radius: 999px;
+  background-color: alpha(@accent_bg_color, 0.18);
+}
+
+button.tag-chip-remove {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+}
+
+button.tag-chip-remove:hover {
+  border-radius: 999px;
+  background-color: @destructive_bg_color;
+  color: white;
+}
+
+/* The entry has no frame, but would still show a focus outline inside the field's own. */
+.tag-input entry,
+.tag-input entry:focus-within {
+  outline: none;
+  box-shadow: none;
+  border: none;
+}
+
+/* Tags on the note's view, styled like the editor's chips without the remove button. */
+.tag-badge {
+  padding: 2px 10px;
+  border-radius: 999px;
+  background-color: alpha(@accent_bg_color, 0.18);
+}
+
+/* No padding around the list, so the menu is exactly as wide as the tag entry. */
+.tag-menu-popover > contents {
+  padding: 0;
+}
+
+.tag-menu > row {
+  padding: 6px 12px;
+}
+
+.tag-sidebar {
+  background-color: @sidebar_bg_color;
+}
+
+/* The two lines of the sidebar toggle's icon. */
+.sidebar-icon-bar {
+  min-width: 14px;
+  min-height: 2px;
+  border-radius: 1px;
+  background-color: currentColor;
+}
+
+.tag-sidebar .tag-check {
+  opacity: 0;
+}
+
+.tag-sidebar row.selected-tag {
+  background-color: alpha(@accent_bg_color, 0.2);
+}
+
+.tag-sidebar row.selected-tag .tag-check {
+  opacity: 1;
+  color: @accent_color;
+}

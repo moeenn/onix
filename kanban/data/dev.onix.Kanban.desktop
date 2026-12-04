@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Onix Kanban
+Comment=Kanban boards for your projects
+Exec=onix-kanban
+Icon=dev.onix.Kanban
+Terminal=false
+Categories=Office;ProjectManagement;GTK;
+Keywords=kanban;tickets;projects;board;
+StartupNotify=true
+StartupWMClass=dev.onix.Kanban

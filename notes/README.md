@@ -1,4 +1,6 @@
-## Onix
+## Onix Notes
+
+Markdown notes organized with tags, stored in `~/.config/onix/notes.db`.
 
 ## Setup
 
@@ -10,7 +12,7 @@ $ sudo apt-get install libadwaita-1-dev librust-gtk4-dev libglib2.0-dev
 $ cargo build --release
 
 // run app.
-$ ./target/release/onix
+$ ./target/release/onix-notes
 ```
 
 ## Install
@@ -19,4 +21,3 @@ $ ./target/release/onix
 // build and install for the current user (binary, launcher and icon).
 $ ./install.sh
 ```
-

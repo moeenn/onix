@@ -11,7 +11,7 @@ use gtk::{gio, glib};
 
 /// Also the name of the installed desktop file and icon, so desktops can match them to the
 /// app's windows.
-const APP_ID: &str = "dev.onix.Onix";
+const APP_ID: &str = "dev.onix.Kanban";
 
 /// Kanban boards for projects and their tickets, stored in `~/.config/onix/data.db`.
 #[derive(Parser)]

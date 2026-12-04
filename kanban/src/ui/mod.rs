@@ -85,7 +85,7 @@ impl Shell {
     fn new(app: &adw::Application, store: Store) -> Rc<Self> {
         let window = adw::ApplicationWindow::builder()
             .application(app)
-            .title("Onix")
+            .title("Onix Kanban")
             .default_width(1500)
             .default_height(900)
             .width_request(600)
