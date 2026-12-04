@@ -9,9 +9,9 @@ use adw::prelude::*;
 use gtk::glib::{self, clone};
 
 use super::dialog::{
-    TAB_WIDTH_CHARS, indent_with_spaces, set_tab_width, trim_pasted_text_in_entry,
-    trim_pasted_text_in_view,
+    TAB_WIDTH_CHARS, set_tab_width, trim_pasted_text_in_entry, trim_pasted_text_in_view,
 };
+use super::markdown_input::assist_typing;
 use super::note_view::{SEARCH_WIDTH, find_matches};
 use super::notes::NotesPage;
 use crate::model::Note;
@@ -111,7 +111,7 @@ impl NoteEditor {
             .build();
         let detail_buffer = detail_view.buffer();
         trim_pasted_text_in_view(&detail_view);
-        indent_with_spaces(&detail_view);
+        assist_typing(&detail_view);
         // Tab stops need the editor's font, which is only known once it's realized.
         detail_view.connect_realize(|view| set_tab_width(view, TAB_WIDTH_CHARS));
         let detail_scroller = gtk::ScrolledWindow::builder()

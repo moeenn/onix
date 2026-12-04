@@ -5,6 +5,7 @@ mod deleted_notes;
 mod deleted_projects;
 mod deleted_tickets;
 mod dialog;
+mod markdown_input;
 mod markdown_view;
 mod note_editor;
 mod note_view;

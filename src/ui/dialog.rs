@@ -6,11 +6,10 @@ use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use chrono::{DateTime, Local, Utc};
-use gtk::gdk;
 use gtk::glib::{self, clone};
 
 use super::board::Board;
-use super::{markdown_view, pointer};
+use super::{markdown_input, markdown_view, pointer};
 use crate::markdown;
 use crate::model::{Status, Ticket};
 
@@ -165,7 +164,7 @@ impl TicketDialog {
             .build();
         let details_buffer = details_view.buffer();
         trim_pasted_text_in_view(&details_view);
-        indent_with_spaces(&details_view);
+        markdown_input::assist_typing(&details_view);
         // Tabs can still arrive by pasting. Tab stops need the editor's font, which is only
         // known once it's realized.
         details_view.connect_realize(|view| set_tab_width(view, TAB_WIDTH_CHARS));
@@ -662,40 +661,6 @@ pub(super) fn trim_pasted_text_in_view(view: &gtk::TextView) {
         ));
     });
 }
-
-/// Makes Tab insert two spaces (replacing any selection) instead of a tab character.
-pub(super) fn indent_with_spaces(view: &gtk::TextView) {
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed(clone!(
-        #[weak]
-        view,
-        #[upgrade_or]
-        glib::Propagation::Proceed,
-        move |_, key, _, modifiers| {
-            let chorded = modifiers.intersects(
-                gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SHIFT_MASK
-                    | gdk::ModifierType::SUPER_MASK,
-            );
-            if key != gdk::Key::Tab || chorded || !view.is_editable() {
-                return glib::Propagation::Proceed;
-            }
-            let buffer = view.buffer();
-            buffer.begin_user_action();
-            buffer.delete_selection(true, true);
-            buffer.insert_interactive_at_cursor(INDENT, true);
-            buffer.end_user_action();
-            view.scroll_mark_onscreen(&buffer.get_insert());
-            glib::Propagation::Stop
-        }
-    ));
-    view.add_controller(keys);
-}
-
-/// What Tab inserts in the details editor.
-const INDENT: &str = "  ";
 
 /// Width of a tab in the details editor, in characters.
 pub(super) const TAB_WIDTH_CHARS: usize = 2;

@@ -20,4 +20,3 @@ $ ./target/release/onix
 $ ./install.sh
 ```
 
-
