@@ -278,7 +278,11 @@ impl NotesPage {
             #[weak]
             this,
             move |entry| {
-                *this.query.borrow_mut() = entry.text().trim().to_lowercase();
+                let query = entry.text().trim().to_lowercase();
+                let was_searching = !this.query.replace(query).is_empty();
+                if was_searching == this.query.borrow().is_empty() {
+                    this.order_cards();
+                }
                 this.apply_filter();
             }
         ));
@@ -468,7 +472,30 @@ impl NotesPage {
             })
             .collect();
         *self.entries.borrow_mut() = entries;
+        if !self.query.borrow().is_empty() {
+            self.order_cards();
+        }
         self.refresh_tags();
+    }
+
+    /// Orders the cards by title, A to Z, while searching, and otherwise most recently
+    /// updated first, as the database lists them.
+    fn order_cards(&self) {
+        let by_title = !self.query.borrow().is_empty();
+        let mut entries = self.entries.borrow_mut();
+        entries.sort_by(|(_, a), (_, b)| {
+            let recent = b.updated_at.cmp(&a.updated_at).then(b.id.cmp(&a.id));
+            if by_title {
+                let title = |note| display_title(note).to_lowercase();
+                title(a).cmp(&title(b)).then(recent)
+            } else {
+                recent
+            }
+        });
+        for (child, _) in entries.iter() {
+            self.grid.remove(child);
+            self.grid.append(child);
+        }
     }
 
     /// Reloads the sidebar's tags from the database, keeping those still there selected.
