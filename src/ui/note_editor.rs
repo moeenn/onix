@@ -14,6 +14,7 @@ use super::dialog::{
 use super::markdown_input::assist_typing;
 use super::note_view::{SEARCH_WIDTH, find_matches};
 use super::notes::NotesPage;
+use super::tag_input::TagInput;
 use crate::model::Note;
 
 /// How often unsaved changes are saved.
@@ -35,6 +36,7 @@ pub struct NoteEditor {
     title_row: adw::EntryRow,
     detail_view: gtk::TextView,
     detail_buffer: gtk::TextBuffer,
+    tag_input: Rc<TagInput>,
     /// Holds the search entry in the top-right corner, revealed by Ctrl+F.
     search_bar: gtk::Revealer,
     search: gtk::SearchEntry,
@@ -128,9 +130,21 @@ impl NoteEditor {
             .orientation(gtk::Orientation::Vertical)
             .spacing(12)
             .build();
+        let tags_heading = gtk::Label::builder()
+            .label("Tags")
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build();
+        let tag_input = TagInput::new(
+            notes,
+            note.as_ref().map(|n| n.tags.clone()).unwrap_or_default(),
+        );
+
         editor.append(&title_list);
         editor.append(&detail_heading);
         editor.append(&detail_scroller);
+        editor.append(&tags_heading);
+        editor.append(tag_input.widget());
         let clamp = adw::Clamp::builder()
             .maximum_size(900)
             .margin_start(18)
@@ -216,6 +230,7 @@ impl NoteEditor {
             title_row,
             detail_view,
             detail_buffer,
+            tag_input,
             search_bar,
             search,
             match_count,
@@ -252,6 +267,11 @@ impl NoteEditor {
             #[weak]
             this,
             move |_| this.update_state()
+        ));
+        self.tag_input.connect_changed(clone!(
+            #[weak]
+            this,
+            move || this.update_state()
         ));
         self.title_row.connect_entry_activated(clone!(
             #[weak]
@@ -338,7 +358,10 @@ impl NoteEditor {
         self.page.connect_hiding(clone!(
             #[weak]
             this,
-            move |_| this.save_on_leave()
+            move |_| {
+                this.tag_input.close_menu();
+                this.save_on_leave();
+            }
         ));
 
         let weak = Rc::downgrade(self);
@@ -373,7 +396,9 @@ impl NoteEditor {
                 #[upgrade_or]
                 glib::Propagation::Proceed,
                 move |_, _| {
-                    if this.search_bar.reveals_child() {
+                    if this.tag_input.close_menu() {
+                        // Only the tag menu closes.
+                    } else if this.search_bar.reveals_child() {
                         this.close_search();
                     } else {
                         this.go_back();
@@ -432,24 +457,29 @@ impl NoteEditor {
         }
     }
 
-    /// The title (`None` when blank) and detail as saved.
-    fn saved_content(&self) -> (Option<String>, String) {
+    /// The title (`None` when blank), detail and tag ids as saved.
+    fn saved_content(&self) -> (Option<String>, String, Vec<i64>) {
         self.note
             .borrow()
             .as_ref()
-            .map(|n| (n.title.clone(), n.detail.clone()))
+            .map(|n| {
+                let tags = n.tags.iter().map(|t| t.id).collect();
+                (n.title.clone(), n.detail.clone(), tags)
+            })
             .unwrap_or_default()
     }
 
-    /// The title (`None` when blank) and detail as currently typed.
-    fn edited_content(&self) -> (Option<String>, String) {
+    /// The title (`None` when blank), detail and tag ids as currently edited. Both lists of
+    /// tags are sorted by name, so they compare equal when the same tags are chosen.
+    fn edited_content(&self) -> (Option<String>, String, Vec<i64>) {
         let title = self.title_row.text();
         let title = Some(title.trim())
             .filter(|t| !t.is_empty())
             .map(str::to_owned);
         let buffer = &self.detail_buffer;
         let detail = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
-        (title, detail.to_string())
+        let tags = self.tag_input.tags().iter().map(|t| t.id).collect();
+        (title, detail.to_string(), tags)
     }
 
     fn is_dirty(&self) -> bool {
@@ -473,9 +503,9 @@ impl NoteEditor {
         false
     }
 
-    /// A new note nothing has been typed into, which isn't saved.
+    /// A new note nothing has been typed into, which isn't saved, even with tags chosen.
     fn is_blank_new_note(&self) -> bool {
-        let (title, detail) = self.edited_content();
+        let (title, detail, _) = self.edited_content();
         self.note.borrow().is_none() && title.is_none() && detail.trim().is_empty()
     }
 
@@ -529,7 +559,7 @@ impl NoteEditor {
         let Some(notes) = self.notes.upgrade() else {
             return;
         };
-        let (title, detail) = self.edited_content();
+        let (title, detail, tags) = self.edited_content();
         let title = match title {
             Some(title) => title,
             None if leaving => self
@@ -540,8 +570,8 @@ impl NoteEditor {
         };
         let existing = self.note.borrow().as_ref().map(|n| n.id);
         let result = match existing {
-            Some(id) => notes.update_note(id, Some(&title), &detail),
-            None => notes.create_note(Some(&title), &detail),
+            Some(id) => notes.update_note(id, Some(&title), &detail, Some(&tags)),
+            None => notes.create_note(Some(&title), &detail, &tags),
         };
         match result {
             Ok(note) => *self.note.borrow_mut() = Some(note),
@@ -596,7 +626,9 @@ impl NoteEditor {
             .selection_bounds()
             .map(|(s, e)| (s.offset(), e.offset()))
             .unwrap_or_else(|| {
-                let at = self.detail_buffer.iter_at_mark(&self.detail_buffer.get_insert());
+                let at = self
+                    .detail_buffer
+                    .iter_at_mark(&self.detail_buffer.get_insert());
                 (at.offset(), at.offset())
             });
         let found = if forward {
@@ -632,15 +664,17 @@ impl NoteEditor {
                 .iter()
                 .position(|m| m.start == s.offset() && m.end == e.offset())
         });
-        self.match_count.set_label(&match (selected, matches.len()) {
-            (_, 0) => "No matches".to_owned(),
-            (Some(index), n) => format!("{} of {n}", index + 1),
-            (None, 1) => "1 match".to_owned(),
-            (None, n) => format!("{n} matches"),
-        });
+        self.match_count
+            .set_label(&match (selected, matches.len()) {
+                (_, 0) => "No matches".to_owned(),
+                (Some(index), n) => format!("{} of {n}", index + 1),
+                (None, 1) => "1 match".to_owned(),
+                (None, n) => format!("{n} matches"),
+            });
         let searching = !self.search.text().is_empty();
         self.match_count.set_visible(searching);
-        self.previous_match_button.set_sensitive(!matches.is_empty());
+        self.previous_match_button
+            .set_sensitive(!matches.is_empty());
         self.next_match_button.set_sensitive(!matches.is_empty());
     }
 

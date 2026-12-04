@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -6,14 +7,14 @@ use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, ffi, params};
 
-use crate::model::{Note, Project, Status, Ticket};
+use crate::model::{Note, Project, Status, Tag, Ticket};
 
 /// Stored in the SQLite header so onix databases can be told apart from others ("ONIX").
 const APPLICATION_ID: i32 = 0x4F52_4758;
 /// 1 and 2 were single-board `project.db` files; 3 is `data.db` with multiple projects;
 /// 4 makes the names of projects that aren't deleted unique; 5 adds notes; 6 adds ticket
-/// completion and archiving.
-const SCHEMA_VERSION: i32 = 6;
+/// completion and archiving; 7 adds note tags.
+const SCHEMA_VERSION: i32 = 7;
 /// The oldest version that can still be upgraded.
 const MIN_SCHEMA_VERSION: i32 = 3;
 
@@ -63,6 +64,22 @@ ALTER TABLE tickets ADD COLUMN archived_at TEXT;
 UPDATE tickets SET completed_at = updated_at WHERE status = 'completed';
 ";
 
+/// Added in version 7. Tag names are unique regardless of case, like project names. A
+/// note's tags go with it when it is purged.
+const TAGS_SCHEMA: &str = "
+CREATE TABLE tags (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT    NOT NULL
+);
+CREATE UNIQUE INDEX tags_name_unique ON tags (name COLLATE NOCASE);
+CREATE TABLE note_tags (
+    note_id INTEGER NOT NULL REFERENCES notes (id) ON DELETE CASCADE,
+    tag_id  INTEGER NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
+    PRIMARY KEY (note_id, tag_id)
+);
+CREATE INDEX note_tags_tag ON note_tags (tag_id);
+";
+
 /// Completed tickets are archived once they have been completed this long.
 const ARCHIVE_AFTER: TimeDelta = TimeDelta::days(7);
 
@@ -100,6 +117,16 @@ const NOTE_COLUMNS: &[Column] = &[
     ("deleted_at", "TEXT", false, false),
 ];
 
+const TAG_COLUMNS: &[Column] = &[
+    ("id", "INTEGER", false, true),
+    ("name", "TEXT", true, false),
+];
+
+const NOTE_TAG_COLUMNS: &[Column] = &[
+    ("note_id", "INTEGER", true, true),
+    ("tag_id", "INTEGER", true, true),
+];
+
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
@@ -111,6 +138,8 @@ pub enum Error {
     NoteNotFound(i64),
     /// Another project that isn't deleted already has this name.
     DuplicateProjectName(String),
+    /// Another tag already has this name.
+    DuplicateTagName(String),
 }
 
 impl fmt::Display for Error {
@@ -125,6 +154,7 @@ impl fmt::Display for Error {
             Error::DuplicateProjectName(name) => {
                 write!(f, "a project named “{name}” already exists")
             }
+            Error::DuplicateTagName(name) => write!(f, "a tag named “{name}” already exists"),
         }
     }
 }
@@ -212,6 +242,7 @@ impl Store {
              {PROJECT_NAME_INDEX_SQL}
              {NOTES_SCHEMA}
              {TICKET_ARCHIVE_SCHEMA}
+             {TAGS_SCHEMA}
              PRAGMA application_id = {APPLICATION_ID};
              PRAGMA user_version = {SCHEMA_VERSION};
              COMMIT;"
@@ -229,6 +260,7 @@ impl Store {
         }
         self.list_notes().map_err(unreadable)?;
         self.list_deleted_notes().map_err(unreadable)?;
+        self.list_tags().map_err(unreadable)?;
         Ok(())
     }
 
@@ -267,7 +299,7 @@ impl Store {
     pub fn create_project(&mut self, name: &str) -> Result<Project> {
         self.conn
             .execute("INSERT INTO projects (name) VALUES (?1)", [name])
-            .map_err(|e| duplicate_name(e, name))?;
+            .map_err(|e| duplicate_project_name(e, name))?;
         Ok(Project {
             id: self.conn.last_insert_rowid(),
             name: name.to_owned(),
@@ -281,7 +313,7 @@ impl Store {
                 "UPDATE projects SET name = ?2 WHERE id = ?1 AND deleted_at IS NULL",
                 params![id, name],
             )
-            .map_err(|e| duplicate_name(e, name))?;
+            .map_err(|e| duplicate_project_name(e, name))?;
         if changed == 0 {
             return Err(Error::ProjectNotFound(id));
         }
@@ -333,7 +365,7 @@ impl Store {
             .ok_or(Error::ProjectNotFound(id))?;
         self.conn
             .execute("UPDATE projects SET deleted_at = NULL WHERE id = ?1", [id])
-            .map_err(|e| duplicate_name(e, &name))?;
+            .map_err(|e| duplicate_project_name(e, &name))?;
         self.get_project(id)
     }
 
@@ -585,33 +617,80 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(&format!(
             "{NOTE_SELECT} WHERE deleted_at IS NULL ORDER BY updated_at DESC, id DESC"
         ))?;
-        let notes = stmt
+        let mut notes = stmt
             .query_map([], note_from_row)?
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.attach_tags(&mut notes)?;
         Ok(notes)
     }
 
     pub fn get_note(&self, id: i64) -> Result<Note> {
-        self.conn
+        let mut note = self
+            .conn
             .query_row(
                 &format!("{NOTE_SELECT} WHERE id = ?1 AND deleted_at IS NULL"),
                 [id],
                 note_from_row,
             )
             .optional()?
-            .ok_or(Error::NoteNotFound(id))
+            .ok_or(Error::NoteNotFound(id))?;
+        self.attach_tags(std::slice::from_mut(&mut note))?;
+        Ok(note)
     }
 
-    pub fn create_note(&mut self, title: Option<&str>, detail: &str) -> Result<Note> {
-        self.conn.execute(
+    /// Fills in the tags of `notes`.
+    fn attach_tags(&self, notes: &mut [Note]) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT note_tags.note_id, tags.id, tags.name FROM note_tags
+             JOIN tags ON tags.id = note_tags.tag_id ORDER BY tags.name COLLATE NOCASE",
+        )?;
+        let mut by_note: HashMap<i64, Vec<Tag>> = HashMap::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                Tag {
+                    id: r.get(1)?,
+                    name: r.get(2)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (note_id, tag) = row?;
+            by_note.entry(note_id).or_default().push(tag);
+        }
+        for note in notes {
+            note.tags = by_note.remove(&note.id).unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    pub fn create_note(
+        &mut self,
+        title: Option<&str>,
+        detail: &str,
+        tag_ids: &[i64],
+    ) -> Result<Note> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "INSERT INTO notes (title, detail, updated_at) VALUES (?1, ?2, ?3)",
             params![title, detail, Utc::now()],
         )?;
-        self.get_note(self.conn.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        set_note_tags(&tx, id, tag_ids)?;
+        tx.commit()?;
+        self.get_note(id)
     }
 
-    pub fn update_note(&mut self, id: i64, title: Option<&str>, detail: &str) -> Result<Note> {
-        let changed = self.conn.execute(
+    /// With `tag_ids` of `None`, the note keeps the tags it has.
+    pub fn update_note(
+        &mut self,
+        id: i64,
+        title: Option<&str>,
+        detail: &str,
+        tag_ids: Option<&[i64]>,
+    ) -> Result<Note> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE notes SET title = ?2, detail = ?3, updated_at = ?4
              WHERE id = ?1 AND deleted_at IS NULL",
             params![id, title, detail, Utc::now()],
@@ -619,6 +698,10 @@ impl Store {
         if changed == 0 {
             return Err(Error::NoteNotFound(id));
         }
+        if let Some(tag_ids) = tag_ids {
+            set_note_tags(&tx, id, tag_ids)?;
+        }
+        tx.commit()?;
         self.get_note(id)
     }
 
@@ -640,10 +723,12 @@ impl Store {
             "SELECT id, title, detail, updated_at, deleted_at FROM notes
              WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC",
         )?;
-        let notes = stmt
+        let notes: Vec<(Note, DateTime<Utc>)> = stmt
             .query_map([], |r| Ok((note_from_row(r)?, r.get(4)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(notes)
+        let (mut notes, deleted_at): (Vec<Note>, Vec<_>) = notes.into_iter().unzip();
+        self.attach_tags(&mut notes)?;
+        Ok(notes.into_iter().zip(deleted_at).collect())
     }
 
     pub fn restore_note(&mut self, id: i64) -> Result<Note> {
@@ -655,6 +740,33 @@ impl Store {
             return Err(Error::NoteNotFound(id));
         }
         self.get_note(id)
+    }
+
+    /// All tags, by name.
+    pub fn list_tags(&self) -> Result<Vec<Tag>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, name FROM tags ORDER BY name COLLATE NOCASE, id")?;
+        let tags = stmt
+            .query_map([], |r| {
+                Ok(Tag {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(tags)
+    }
+
+    /// `name` should only have characters that `model::is_tag_char` allows.
+    pub fn create_tag(&mut self, name: &str) -> Result<Tag> {
+        self.conn
+            .execute("INSERT INTO tags (name) VALUES (?1)", [name])
+            .map_err(|e| on_unique_violation(e, || Error::DuplicateTagName(name.to_owned())))?;
+        Ok(Tag {
+            id: self.conn.last_insert_rowid(),
+            name: name.to_owned(),
+        })
     }
 
     /// Removes a deleted note from the database for good. Notes that aren't deleted can't
@@ -671,6 +783,17 @@ impl Store {
     }
 }
 
+/// Replaces the tags of note `id` with `tag_ids`.
+fn set_note_tags(conn: &Connection, id: i64, tag_ids: &[i64]) -> Result<()> {
+    conn.execute("DELETE FROM note_tags WHERE note_id = ?1", [id])?;
+    let mut stmt =
+        conn.prepare_cached("INSERT OR IGNORE INTO note_tags (note_id, tag_id) VALUES (?1, ?2)")?;
+    for tag_id in tag_ids {
+        stmt.execute([id, *tag_id])?;
+    }
+    Ok(())
+}
+
 /// Makes room at the top of the `status` column of `project_id`'s board.
 fn shift_down(conn: &Connection, project_id: i64, status: Status) -> Result<()> {
     conn.execute(
@@ -684,12 +807,17 @@ fn shift_down(conn: &Connection, project_id: i64, status: Status) -> Result<()> 
 }
 
 /// Turns a unique-index violation on the project name into `DuplicateProjectName`.
-fn duplicate_name(e: rusqlite::Error, name: &str) -> Error {
+fn duplicate_project_name(e: rusqlite::Error, name: &str) -> Error {
+    on_unique_violation(e, || Error::DuplicateProjectName(name.to_owned()))
+}
+
+/// Turns a unique-index violation into `error()`, and any other error into `Error::Sqlite`.
+fn on_unique_violation(e: rusqlite::Error, error: impl FnOnce() -> Error) -> Error {
     match &e {
         rusqlite::Error::SqliteFailure(failure, _)
             if failure.extended_code == ffi::SQLITE_CONSTRAINT_UNIQUE =>
         {
-            Error::DuplicateProjectName(name.to_owned())
+            error()
         }
         _ => e.into(),
     }
@@ -714,6 +842,7 @@ fn note_from_row(row: &Row<'_>) -> rusqlite::Result<Note> {
         title: row.get(1)?,
         detail: row.get(2)?,
         updated_at: row.get(3)?,
+        tags: Vec::new(),
     })
 }
 
@@ -806,7 +935,7 @@ fn validate(conn: &Connection) -> Result<()> {
         conn.execute_batch(&format!(
             "BEGIN;
              {TICKET_ARCHIVE_SCHEMA}
-             PRAGMA user_version = {SCHEMA_VERSION};
+             PRAGMA user_version = 6;
              COMMIT;"
         ))
         .map_err(|e| {
@@ -815,6 +944,21 @@ fn validate(conn: &Connection) -> Result<()> {
         })?;
     }
     validate_table(conn, "tickets", TICKET_COLUMNS)?;
+
+    if version <= 6 {
+        conn.execute_batch(&format!(
+            "BEGIN;
+             {TAGS_SCHEMA}
+             PRAGMA user_version = {SCHEMA_VERSION};
+             COMMIT;"
+        ))
+        .map_err(|e| {
+            let _ = conn.execute_batch("ROLLBACK");
+            Error::Invalid(format!("could not add note tags ({e})"))
+        })?;
+    }
+    validate_table(conn, "tags", TAG_COLUMNS)?;
+    validate_table(conn, "note_tags", NOTE_TAG_COLUMNS)?;
     Ok(())
 }
 
@@ -1236,8 +1380,8 @@ mod tests {
     fn notes_crud_and_soft_delete() {
         let path = temp_path("notes");
         let mut store = Store::open(&path).unwrap();
-        let a = store.create_note(None, "first").unwrap();
-        let b = store.create_note(Some("Groceries"), "- milk").unwrap();
+        let a = store.create_note(None, "first", &[]).unwrap();
+        let b = store.create_note(Some("Groceries"), "- milk", &[]).unwrap();
         assert_eq!(a.title, None);
         assert_eq!(b.title.as_deref(), Some("Groceries"));
 
@@ -1245,7 +1389,9 @@ mod tests {
             store.list_notes().unwrap().iter().map(|n| n.id).collect()
         };
         assert_eq!(ids(&store), vec![b.id, a.id], "most recently updated first");
-        let updated = store.update_note(a.id, Some("Title"), "changed").unwrap();
+        let updated = store
+            .update_note(a.id, Some("Title"), "changed", None)
+            .unwrap();
         assert_eq!(updated.detail, "changed");
         assert_eq!(ids(&store), vec![a.id, b.id]);
 
@@ -1253,7 +1399,7 @@ mod tests {
         assert_eq!(ids(&store), vec![b.id]);
         assert!(matches!(store.get_note(a.id), Err(Error::NoteNotFound(_))));
         assert!(matches!(
-            store.update_note(a.id, None, ""),
+            store.update_note(a.id, None, "", None),
             Err(Error::NoteNotFound(_))
         ));
         assert!(matches!(
@@ -1290,7 +1436,7 @@ mod tests {
             .unwrap();
 
         let mut store = Store::open(&path).unwrap();
-        store.create_note(None, "hello").unwrap();
+        store.create_note(None, "hello", &[]).unwrap();
         drop(store);
         let store = Store::open(&path).unwrap();
         assert_eq!(store.list_notes().unwrap().len(), 1);
@@ -1415,6 +1561,90 @@ mod tests {
         drop(store);
         let version: i32 = Connection::open(&path)
             .unwrap()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn tags_notes() {
+        let path = temp_path("tags");
+        let mut store = Store::open(&path).unwrap();
+        let work = store.create_tag("work").unwrap();
+        let home = store.create_tag("home-office").unwrap();
+        assert!(matches!(
+            store.create_tag("WORK"),
+            Err(Error::DuplicateTagName(_))
+        ));
+        let names: Vec<String> = store
+            .list_tags()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, ["home-office", "work"], "by name");
+
+        let note = store
+            .create_note(Some("a"), "", &[work.id, home.id])
+            .unwrap();
+        assert_eq!(note.tags, [home.clone(), work.clone()], "sorted by name");
+        // Updating without tags keeps them, as when ticking a task in the note's view.
+        let note = store.update_note(note.id, Some("a"), "x", None).unwrap();
+        assert_eq!(note.tags.len(), 2);
+        let note = store
+            .update_note(note.id, Some("a"), "x", Some(&[work.id]))
+            .unwrap();
+        assert_eq!(note.tags, [work.clone()]);
+        assert_eq!(store.list_notes().unwrap()[0].tags, [work.clone()]);
+
+        store.delete_note(note.id).unwrap();
+        assert_eq!(
+            store.list_deleted_notes().unwrap()[0].0.tags,
+            [work.clone()]
+        );
+        store.purge_note(note.id).unwrap();
+        let rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM note_tags", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "purging a note removes its tags");
+        assert_eq!(
+            store.list_tags().unwrap().len(),
+            2,
+            "but not the tags themselves"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn migrates_version_6_files() {
+        let path = temp_path("migrate-v6");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "{SCHEMA}
+                 {PROJECT_NAME_INDEX_SQL}
+                 {NOTES_SCHEMA}
+                 {TICKET_ARCHIVE_SCHEMA}
+                 INSERT INTO notes (title, detail, updated_at)
+                 VALUES ('Old', '', '2026-01-01 00:00:00+00:00');
+                 PRAGMA application_id = {APPLICATION_ID};
+                 PRAGMA user_version = 6;"
+            ))
+            .unwrap();
+
+        let mut store = Store::open(&path).unwrap();
+        assert!(store.list_notes().unwrap()[0].tags.is_empty());
+        let tag = store.create_tag("old").unwrap();
+        store
+            .update_note(1, Some("Old"), "", Some(&[tag.id]))
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.get_note(1).unwrap().tags, [tag]);
+        let version: i32 = store
+            .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);

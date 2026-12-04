@@ -1,6 +1,8 @@
-//! Grid of note cards with a search bar, and the note view and editor pushed on top of it.
+//! Grid of note cards with a search bar and a sidebar of tags to filter them by, and the note
+//! view and editor pushed on top of it.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -11,8 +13,9 @@ use super::deleted_notes::{self, DeletedNotesPage};
 use super::note_editor::NoteEditor;
 use super::note_view::NoteView;
 use super::pointer;
+use super::tag_dialog;
 use crate::db::Store;
-use crate::model::Note;
+use crate::model::{Note, Tag};
 
 /// Tag of the notes page in the navigation view, for returning to it.
 pub const PAGE_TAG: &str = "notes";
@@ -22,6 +25,9 @@ const CARD_WIDTH: i32 = 400;
 const SEARCH_DEBOUNCE_MS: u32 = 250;
 /// How much of a note's detail its card shows.
 const PREVIEW_CHARS: usize = 60;
+/// How wide a note card's title grows, in characters, before wrapping to leave room for tags.
+const TITLE_WIDTH_CHARS: i32 = 24;
+const SIDEBAR_WIDTH: i32 = 275;
 
 pub struct NotesPage {
     store: Rc<RefCell<Store>>,
@@ -32,6 +38,12 @@ pub struct NotesPage {
     new_button: gtk::Button,
     empty_new_button: gtk::Button,
     search: gtk::SearchEntry,
+    new_tag_button: gtk::Button,
+    tag_list: gtk::ListBox,
+    /// Sidebar rows in the list's order, paired with the tag they show.
+    tags: RefCell<Vec<(gtk::ListBoxRow, Tag)>>,
+    /// Ids of the tags picked in the sidebar. Only notes with all of them are shown.
+    selected_tags: RefCell<HashSet<i64>>,
     /// Pushed on top of this page from the search bar's menu.
     _deleted: Rc<DeletedNotesPage>,
     /// Shows the "cards" grid, the "empty" status page, or "no-results" while searching.
@@ -120,18 +132,55 @@ impl NotesPage {
             .build();
         let no_results = adw::StatusPage::builder()
             .title("No Results")
-            .description("No notes match your search.")
+            .description("No notes match your search and selected tags.")
             .build();
 
-        let content = gtk::Stack::new();
+        let content = gtk::Stack::builder().hexpand(true).build();
         content.add_named(&grid_scroller, Some("cards"));
         content.add_named(&empty, Some("empty"));
         content.add_named(&no_results, Some("no-results"));
 
+        let new_tag_button = gtk::Button::builder()
+            .label("New Tag")
+            .tooltip_text("Add a tag")
+            .margin_start(6)
+            .margin_end(6)
+            .margin_top(6)
+            .build();
+        new_tag_button.set_cursor_from_name(Some("pointer"));
+        let tag_list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .css_classes(["navigation-sidebar"])
+            .build();
+        tag_list.set_placeholder(Some(
+            &gtk::Label::builder()
+                .label("No tags")
+                .margin_top(12)
+                .css_classes(["dim-label"])
+                .build(),
+        ));
+        let tag_scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&tag_list)
+            .build();
+        let sidebar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .width_request(SIDEBAR_WIDTH)
+            .css_classes(["tag-sidebar"])
+            .build();
+        sidebar.append(&new_tag_button);
+        sidebar.append(&tag_scroller);
+        let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        body.append(&sidebar);
+        body.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        body.append(&content);
+
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
         toolbar.add_top_bar(&search_bar);
-        toolbar.set_content(Some(&content));
+        toolbar.set_content(Some(&body));
         let page = adw::NavigationPage::builder()
             .title("Notes")
             .tag(PAGE_TAG)
@@ -151,6 +200,10 @@ impl NotesPage {
             new_button,
             empty_new_button,
             search,
+            new_tag_button,
+            tag_list,
+            tags: RefCell::default(),
+            selected_tags: RefCell::default(),
             _deleted: deleted,
             content,
             grid,
@@ -185,6 +238,16 @@ impl NotesPage {
             }
         ));
         self.search.connect_stop_search(|entry| entry.set_text(""));
+        self.new_tag_button.connect_clicked(clone!(
+            #[weak]
+            this,
+            move |_| tag_dialog::open(&this)
+        ));
+        self.tag_list.connect_row_activated(clone!(
+            #[weak]
+            this,
+            move |_, row| this.toggle_tag(row)
+        ));
 
         // Bubble phase, so a "/" typed into a text field still reaches that field first.
         let shortcuts = gtk::ShortcutController::new();
@@ -270,6 +333,10 @@ impl NotesPage {
         &self.navigation
     }
 
+    pub fn window(&self) -> &adw::ApplicationWindow {
+        &self.window
+    }
+
     pub fn focus_search(&self) {
         self.search.grab_focus();
     }
@@ -342,7 +409,71 @@ impl NotesPage {
             })
             .collect();
         *self.entries.borrow_mut() = entries;
+        self.refresh_tags();
+    }
+
+    /// Reloads the sidebar's tags from the database, keeping those still there selected.
+    fn refresh_tags(&self) {
+        let tags = match self.store.borrow().list_tags() {
+            Ok(tags) => tags,
+            Err(e) => {
+                self.toast(&format!("Could not load tags: {e}"));
+                return;
+            }
+        };
+        self.selected_tags
+            .borrow_mut()
+            .retain(|id| tags.iter().any(|t| t.id == *id));
+        let selected = self.selected_tags.borrow();
+        self.tag_list.remove_all();
+        let rows: Vec<(gtk::ListBoxRow, Tag)> = tags
+            .into_iter()
+            .map(|tag| {
+                let row = tag_row(&tag);
+                set_row_selected(&row, selected.contains(&tag.id));
+                self.tag_list.append(&row);
+                (row, tag)
+            })
+            .collect();
+        drop(selected);
+        *self.tags.borrow_mut() = rows;
         self.apply_filter();
+    }
+
+    /// Selects the sidebar's tag at `row`, or unselects it if it was selected.
+    fn toggle_tag(&self, row: &gtk::ListBoxRow) {
+        let Some(id) = usize::try_from(row.index())
+            .ok()
+            .and_then(|i| self.tags.borrow().get(i).map(|(_, t)| t.id))
+        else {
+            return;
+        };
+        let selected = {
+            let mut tags = self.selected_tags.borrow_mut();
+            tags.insert(id) || !tags.remove(&id)
+        };
+        set_row_selected(row, selected);
+        self.apply_filter();
+    }
+
+    /// Stored tags, by name.
+    pub fn list_tags(&self) -> Result<Vec<Tag>, String> {
+        self.store.borrow().list_tags().map_err(|e| e.to_string())
+    }
+
+    pub fn create_tag(&self, name: &str) -> Result<Tag, String> {
+        let tag = self
+            .store
+            .borrow_mut()
+            .create_tag(name)
+            .map_err(|e| e.to_string())?;
+        self.refresh_tags();
+        Ok(tag)
+    }
+
+    /// Whether `note` has every tag in `tags`.
+    fn has_tags(note: &Note, tags: &HashSet<i64>) -> bool {
+        tags.iter().all(|id| note.tags.iter().any(|t| t.id == *id))
     }
 
     /// Case-insensitive substring match on the title or detail. `query` is already lowercased.
@@ -355,10 +486,12 @@ impl NotesPage {
 
     fn apply_filter(&self) {
         let query = self.query.borrow();
+        let tags = self.selected_tags.borrow();
         let entries = self.entries.borrow();
         let mut shown = 0;
         for (child, note) in entries.iter() {
-            let visible = query.is_empty() || Self::matches(note, &query);
+            let visible =
+                (query.is_empty() || Self::matches(note, &query)) && Self::has_tags(note, &tags);
             child.set_visible(visible);
             shown += usize::from(visible);
         }
@@ -461,11 +594,16 @@ impl NotesPage {
         deleted
     }
 
-    pub fn create_note(self: &Rc<Self>, title: Option<&str>, detail: &str) -> Result<Note, String> {
+    pub fn create_note(
+        self: &Rc<Self>,
+        title: Option<&str>,
+        detail: &str,
+        tag_ids: &[i64],
+    ) -> Result<Note, String> {
         let note = self
             .store
             .borrow_mut()
-            .create_note(title, detail)
+            .create_note(title, detail, tag_ids)
             .map_err(|e| e.to_string())?;
         self.refresh();
         Ok(note)
@@ -476,16 +614,54 @@ impl NotesPage {
         id: i64,
         title: Option<&str>,
         detail: &str,
+        tag_ids: Option<&[i64]>,
     ) -> Result<Note, String> {
         let result = self
             .store
             .borrow_mut()
-            .update_note(id, title, detail)
+            .update_note(id, title, detail, tag_ids)
             .map_err(|e| e.to_string());
         // Also on failure, in case the note was deleted meanwhile.
         self.refresh();
         result
     }
+}
+
+/// A sidebar row with the tag's name.
+fn tag_row(tag: &Tag) -> gtk::ListBoxRow {
+    let check = gtk::Label::builder()
+        .label("✓")
+        .css_classes(["tag-check"])
+        .build();
+    let name = gtk::Label::builder()
+        .label(&tag.name)
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .build();
+    let content = gtk::Box::builder().spacing(8).build();
+    content.append(&check);
+    content.append(&name);
+    let row = gtk::ListBoxRow::builder()
+        .child(&content)
+        .tooltip_text(format!("Show notes tagged “{}”", tag.name))
+        .build();
+    row.set_cursor_from_name(Some("pointer"));
+    row
+}
+
+/// Highlights the row of a selected tag and shows its check mark.
+fn set_row_selected(row: &gtk::ListBoxRow, selected: bool) {
+    if selected {
+        row.add_css_class("selected-tag");
+    } else {
+        row.remove_css_class("selected-tag");
+    }
+    row.update_state(&[gtk::accessible::State::Checked(if selected {
+        gtk::AccessibleTristate::True
+    } else {
+        gtk::AccessibleTristate::False
+    })]);
 }
 
 /// A grid of equally sized note cards.
@@ -581,16 +757,23 @@ pub fn note_card(note: &Note, meta: Option<&str>, menu: &gio::Menu) -> gtk::Box 
         .hexpand(true)
         .valign(gtk::Align::Center)
         .build();
-    // A tiny max width lets the label wrap to the card instead of widening it.
+    // A tiny max width lets the label wrap to the card instead of widening it. With tags, it
+    // only grows as wide as its text, so the tags follow right after it.
     let title = gtk::Label::builder()
         .label(display_title(note))
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .max_width_chars(1)
+        .max_width_chars(if note.tags.is_empty() {
+            1
+        } else {
+            TITLE_WIDTH_CHARS
+        })
         .xalign(0.0)
         .css_classes(["title-4"])
         .build();
-    text.append(&title);
+    let title_row = gtk::Box::builder().spacing(8).build();
+    title_row.append(&title);
+    text.append(&title_row);
     if let Some(meta) = meta {
         let meta = gtk::Label::builder()
             .label(meta)
@@ -599,6 +782,28 @@ pub fn note_card(note: &Note, meta: Option<&str>, menu: &gio::Menu) -> gtk::Box 
             .css_classes(["dim-label", "caption"])
             .build();
         text.append(&meta);
+    }
+    // Right after the title. Wraps onto more rows when the tags don't fit on one. Not a target
+    // for clicks, so clicking a chip opens the note like the rest of the card.
+    if !note.tags.is_empty() {
+        let chips = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .max_children_per_line(64)
+            .column_spacing(6)
+            .row_spacing(6)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
+            .can_target(false)
+            .css_classes(["note-card-tags"])
+            .build();
+        for tag in &note.tags {
+            let chip = gtk::Label::builder()
+                .label(&tag.name)
+                .css_classes(["tag-badge", "caption"])
+                .build();
+            chips.append(&chip);
+        }
+        title_row.append(&chips);
     }
 
     // A text label rather than an icon, so the button shows regardless of icon theme.
@@ -646,8 +851,10 @@ fn preview(detail: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::{NotesPage, PREVIEW_CHARS, preview};
-    use crate::model::Note;
+    use crate::model::{Note, Tag};
 
     #[test]
     fn preview_takes_the_first_characters_on_one_line() {
@@ -677,6 +884,7 @@ mod tests {
             title: Some("Meeting Notes".into()),
             detail: "Discuss the Q3 roadmap".into(),
             updated_at: chrono::Utc::now(),
+            tags: Vec::new(),
         };
         assert!(NotesPage::matches(&note, "meeting"));
         assert!(NotesPage::matches(&note, "q3 road"));
@@ -686,5 +894,24 @@ mod tests {
             ..note
         };
         assert!(!NotesPage::matches(&untitled, "meeting"));
+    }
+
+    #[test]
+    fn tag_filter_needs_every_selected_tag() {
+        let tag = |id, name: &str| Tag {
+            id,
+            name: name.into(),
+        };
+        let note = Note {
+            id: 1,
+            title: None,
+            detail: String::new(),
+            updated_at: chrono::Utc::now(),
+            tags: vec![tag(1, "a"), tag(2, "b")],
+        };
+        assert!(NotesPage::has_tags(&note, &HashSet::new()));
+        assert!(NotesPage::has_tags(&note, &HashSet::from([1])));
+        assert!(NotesPage::has_tags(&note, &HashSet::from([1, 2])));
+        assert!(!NotesPage::has_tags(&note, &HashSet::from([1, 3])));
     }
 }

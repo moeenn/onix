@@ -13,6 +13,8 @@ mod notes;
 mod pointer;
 mod project_dialog;
 mod projects;
+mod tag_dialog;
+mod tag_input;
 mod ticket_preview;
 
 use std::cell::RefCell;

@@ -45,6 +45,8 @@ pub struct NoteView {
     copy_button: gtk::Button,
     title_label: gtk::Label,
     meta_label: gtk::Label,
+    /// The note's tags, opposite the date.
+    tags_box: gtk::Box,
     /// Holds the rendered markdown, rebuilt each time the note changes.
     details: gtk::Box,
     /// Holds the search entry in the top-right corner, revealed by Ctrl+F.
@@ -148,8 +150,17 @@ impl NoteView {
         let meta_label = gtk::Label::builder()
             .wrap(true)
             .xalign(0.0)
+            .hexpand(true)
             .css_classes(["dim-label", "caption"])
             .build();
+        let tags_box = gtk::Box::builder()
+            .spacing(6)
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::Center)
+            .build();
+        let meta_row = gtk::Box::builder().spacing(12).build();
+        meta_row.append(&meta_label);
+        meta_row.append(&tags_box);
         let details = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .css_classes(["ticket-preview"])
@@ -159,7 +170,7 @@ impl NoteView {
             .spacing(12)
             .build();
         content.append(&title_row);
-        content.append(&meta_label);
+        content.append(&meta_row);
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         content.append(&details);
         let clamp = adw::Clamp::builder()
@@ -227,6 +238,7 @@ impl NoteView {
             copy_button,
             title_label,
             meta_label,
+            tags_box,
             details,
             search_bar,
             search,
@@ -508,6 +520,17 @@ impl NoteView {
         self.title_label.set_visible(note.title.is_some());
         self.meta_label
             .set_label(&format!("Updated {}", format_time(note.updated_at)));
+        while let Some(child) = self.tags_box.first_child() {
+            self.tags_box.remove(&child);
+        }
+        for tag in &note.tags {
+            let badge = gtk::Label::builder()
+                .label(&tag.name)
+                .css_classes(["tag-badge", "caption"])
+                .build();
+            self.tags_box.append(&badge);
+        }
+        self.tags_box.set_visible(!note.tags.is_empty());
         while let Some(child) = self.details.first_child() {
             self.details.remove(&child);
         }
@@ -544,7 +567,7 @@ impl NoteView {
         };
         let note = self.note.borrow().clone();
         let detail = markdown::set_task(&note.detail, marker, checked);
-        match notes.update_note(note.id, note.title.as_deref(), &detail) {
+        match notes.update_note(note.id, note.title.as_deref(), &detail, None) {
             Ok(updated) => {
                 self.meta_label
                     .set_label(&format!("Updated {}", format_time(updated.updated_at)));
