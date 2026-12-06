@@ -10,9 +10,9 @@ use adw::prelude::*;
 use gtk::glib::{self, clone};
 use gtk::pango;
 
-use super::text::format_time;
 use super::markdown_view;
 use super::notes::{NotesPage, display_title};
+use super::text::format_time;
 use crate::markdown;
 use crate::model::Note;
 

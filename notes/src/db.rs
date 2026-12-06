@@ -552,10 +552,8 @@ mod tests {
     use super::*;
 
     fn temp_path(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "onix-notes-test-{}-{name}.db",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("onix-notes-test-{}-{name}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         path
     }

@@ -89,27 +89,34 @@ impl Shell {
     fn connect_signals(self: &Rc<Self>) {
         let shell = Rc::clone(self);
 
-        let focus_search = gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("<Control>f"),
-            Some(gtk::CallbackAction::new(clone!(
-                #[weak]
-                shell,
-                #[upgrade_or]
-                glib::Propagation::Proceed,
-                move |_, _| {
-                    if shell.window.visible_dialog().is_some() {
-                        return glib::Propagation::Proceed;
-                    }
-                    if shell.notes_page_visible() {
-                        shell.notes.focus_search();
-                        return glib::Propagation::Stop;
-                    }
-                    glib::Propagation::Proceed
-                }
-            ))),
-        );
+        // On the window rather than the notes page, which only sees keys while something in it
+        // has the focus, and at times nothing does, such as at startup. Bubble phase, so a "/"
+        // typed into a text field still reaches that field first.
+        let notes_shortcuts: [(&str, fn(&Rc<NotesPage>)); 4] = [
+            ("<Control>f", |notes| notes.open_search()),
+            ("slash", |notes| notes.open_search()),
+            ("<Control>n", |notes| notes.new_note()),
+            ("<Control>b", |notes| notes.toggle_sidebar()),
+        ];
         let shortcuts = gtk::ShortcutController::new();
-        shortcuts.add_shortcut(focus_search);
+        for (trigger, run) in notes_shortcuts {
+            shortcuts.add_shortcut(gtk::Shortcut::new(
+                gtk::ShortcutTrigger::parse_string(trigger),
+                Some(gtk::CallbackAction::new(clone!(
+                    #[weak]
+                    shell,
+                    #[upgrade_or]
+                    glib::Propagation::Proceed,
+                    move |_, _| {
+                        if shell.window.visible_dialog().is_some() || !shell.notes_page_visible() {
+                            return glib::Propagation::Proceed;
+                        }
+                        run(&shell.notes);
+                        glib::Propagation::Stop
+                    }
+                ))),
+            ));
+        }
         self.window.add_controller(shortcuts);
 
         // Autosave only runs every few seconds; keep what was typed since.

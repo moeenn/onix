@@ -36,11 +36,12 @@ pub struct NotesPage {
     toasts: adw::ToastOverlay,
     page: adw::NavigationPage,
     navigation: adw::NavigationView,
-    new_button: gtk::Button,
     empty_new_button: gtk::Button,
+    /// Holds the search entry, revealed by "/" or Ctrl+F.
+    search_revealer: gtk::Revealer,
     search: gtk::SearchEntry,
-    /// Shows the tag sidebar while active.
-    sidebar_button: gtk::ToggleButton,
+    /// Holds the tag sidebar beside the cards.
+    split: adw::OverlaySplitView,
     new_tag_button: gtk::Button,
     tag_list: gtk::ListBox,
     /// Sidebar rows in the list's order, paired with the tag they show.
@@ -70,53 +71,17 @@ impl NotesPage {
         navigation: &adw::NavigationView,
         store: Rc<RefCell<Store>>,
     ) -> Rc<Self> {
-        let new_button = gtk::Button::builder()
-            .label("New Note")
-            .tooltip_text("Add a note (Ctrl+N)")
-            .css_classes(["suggested-action"])
-            .build();
-        new_button.set_cursor_from_name(Some("pointer"));
-        let header = adw::HeaderBar::new();
-        header.pack_start(&new_button);
-
         // GtkSearchEntry emits `search-changed` only after `search-delay` ms without typing.
         let search = gtk::SearchEntry::builder()
-            .placeholder_text("Press / to search notes")
+            .placeholder_text("Search notes")
             .search_delay(SEARCH_DEBOUNCE_MS)
+            .build();
+        // Still expands while hidden, so the buttons after it stay at the end of the row.
+        let search_revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::Crossfade)
             .hexpand(true)
+            .child(&search)
             .build();
-        let search_bar = gtk::Box::builder()
-            .margin_start(12)
-            .margin_end(12)
-            .margin_top(6)
-            .margin_bottom(6)
-            .build();
-        // Two bars drawn in CSS rather than an icon, so the button shows regardless of icon theme.
-        let sidebar_icon = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(4)
-            .valign(gtk::Align::Center)
-            .halign(gtk::Align::Center)
-            .build();
-        sidebar_icon.append(
-            &gtk::Box::builder()
-                .css_classes(["sidebar-icon-bar"])
-                .build(),
-        );
-        sidebar_icon.append(
-            &gtk::Box::builder()
-                .css_classes(["sidebar-icon-bar"])
-                .build(),
-        );
-        let sidebar_button = gtk::ToggleButton::builder()
-            .child(&sidebar_icon)
-            .active(true)
-            .tooltip_text("Toggle sidebar (Ctrl+B)")
-            .margin_end(6)
-            .build();
-        sidebar_button.set_cursor_from_name(Some("pointer"));
-        search_bar.append(&sidebar_button);
-        search_bar.append(&search);
 
         let menu = gio::Menu::new();
         let deleted_item = gio::MenuItem::new(Some("Deleted Notes"), None);
@@ -130,19 +95,31 @@ impl NotesPage {
             .child(&gtk::Label::new(Some("⋯")))
             .menu_model(&menu)
             .tooltip_text("More")
-            .margin_start(6)
+            .css_classes(["flat"])
             .build();
         menu_button.set_cursor_from_name(Some("pointer"));
         pointer::set_on_menu_items(menu_button.popover());
         pointer::mark_destructive_menu_items(menu_button.popover(), &["Deleted Notes"]);
+        // The header bar keeps its title centered, leaving a gap beside the narrower of its
+        // start and end. So the whole row, window buttons included, is the title.
+        let window_buttons = gtk::WindowControls::new(gtk::PackType::End);
+        window_buttons
+            .bind_property("empty", &window_buttons, "visible")
+            .invert_boolean()
+            .sync_create()
+            .build();
+        let search_bar = gtk::Box::builder().spacing(6).hexpand(true).build();
+        search_bar.append(&search_revealer);
         search_bar.append(&menu_button);
-        // The buttons on either side of the search entry match in width.
-        let button_widths = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
-        button_widths.add_widget(&sidebar_button);
-        button_widths.add_widget(&menu_button);
+        search_bar.append(&window_buttons);
+        let header = adw::HeaderBar::builder()
+            .title_widget(&search_bar)
+            .show_end_title_buttons(false)
+            .build();
 
         let grid = card_grid();
         grid.set_activate_on_single_click(true);
+        grid.set_margin_top(0);
         let grid_scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
@@ -173,9 +150,7 @@ impl NotesPage {
         let new_tag_button = gtk::Button::builder()
             .label("New Tag")
             .tooltip_text("Add a tag")
-            .margin_start(6)
-            .margin_end(6)
-            .margin_top(6)
+            .hexpand(true)
             .build();
         new_tag_button.set_cursor_from_name(Some("pointer"));
         let tag_list = gtk::ListBox::builder()
@@ -194,39 +169,32 @@ impl NotesPage {
             .vexpand(true)
             .child(&tag_list)
             .build();
-        let sidebar = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
-            .width_request(SIDEBAR_WIDTH)
+        // The sidebar has a header bar of its own, so it runs the window's full height.
+        let sidebar_toolbar = adw::ToolbarView::builder()
             .css_classes(["tag-sidebar"])
             .build();
-        sidebar.append(&new_tag_button);
-        sidebar.append(&tag_scroller);
-        let separator = gtk::Separator::new(gtk::Orientation::Vertical);
-        sidebar_button
-            .bind_property("active", &sidebar, "visible")
-            .sync_create()
-            .build();
-        sidebar_button
-            .bind_property("active", &separator, "visible")
-            .sync_create()
-            .build();
-        // The search bar sits above the cards only, so the sidebar runs up to the header.
-        let main = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        main.append(&search_bar);
-        main.append(&content);
-        let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        body.append(&sidebar);
-        body.append(&separator);
-        body.append(&main);
+        sidebar_toolbar.add_top_bar(
+            &adw::HeaderBar::builder()
+                .title_widget(&new_tag_button)
+                .build(),
+        );
+        sidebar_toolbar.set_content(Some(&tag_scroller));
 
-        let toolbar = adw::ToolbarView::new();
-        toolbar.add_top_bar(&header);
-        toolbar.set_content(Some(&body));
+        let main_toolbar = adw::ToolbarView::new();
+        main_toolbar.add_top_bar(&header);
+        main_toolbar.set_content(Some(&content));
+
+        let split = adw::OverlaySplitView::builder()
+            .sidebar(&sidebar_toolbar)
+            .content(&main_toolbar)
+            .min_sidebar_width(f64::from(SIDEBAR_WIDTH))
+            .max_sidebar_width(f64::from(SIDEBAR_WIDTH))
+            .build();
+
         let page = adw::NavigationPage::builder()
             .title("Notes")
             .tag(PAGE_TAG)
-            .child(&toolbar)
+            .child(&split)
             .build();
 
         let deleted = DeletedNotesPage::new(toasts, navigation, Rc::clone(&store));
@@ -239,10 +207,10 @@ impl NotesPage {
             toasts: toasts.clone(),
             page,
             navigation: navigation.clone(),
-            new_button,
             empty_new_button,
+            search_revealer,
             search,
-            sidebar_button,
+            split,
             new_tag_button,
             tag_list,
             tags: RefCell::default(),
@@ -262,11 +230,6 @@ impl NotesPage {
 
     fn connect_signals(self: &Rc<Self>) {
         let this = Rc::clone(self);
-        self.new_button.connect_clicked(clone!(
-            #[weak]
-            this,
-            move |_| this.open_editor(None)
-        ));
         self.empty_new_button.connect_clicked(clone!(
             #[weak]
             this,
@@ -284,7 +247,12 @@ impl NotesPage {
                 this.apply_filter();
             }
         ));
-        self.search.connect_stop_search(|entry| entry.set_text(""));
+        // Also closed by the Escape shortcut below, before the entry sees the key.
+        self.search.connect_stop_search(clone!(
+            #[weak]
+            this,
+            move |_| this.close_search()
+        ));
         self.new_tag_button.connect_clicked(clone!(
             #[weak]
             this,
@@ -296,49 +264,26 @@ impl NotesPage {
             move |_, row| this.toggle_tag(row)
         ));
 
-        // Bubble phase, so a "/" typed into a text field still reaches that field first.
-        let shortcuts = gtk::ShortcutController::new();
-        shortcuts.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("slash"),
+        // Capture phase, so Escape closes an open search wherever the focus is on the page.
+        let escape = gtk::ShortcutController::new();
+        escape.set_propagation_phase(gtk::PropagationPhase::Capture);
+        escape.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("Escape"),
             Some(gtk::CallbackAction::new(clone!(
                 #[weak]
                 this,
                 #[upgrade_or]
                 glib::Propagation::Proceed,
                 move |_, _| {
-                    this.focus_search();
+                    if !this.search_revealer.reveals_child() {
+                        return glib::Propagation::Proceed;
+                    }
+                    this.close_search();
                     glib::Propagation::Stop
                 }
             ))),
         ));
-        shortcuts.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("<Control>n"),
-            Some(gtk::CallbackAction::new(clone!(
-                #[weak]
-                this,
-                #[upgrade_or]
-                glib::Propagation::Proceed,
-                move |_, _| {
-                    this.open_editor(None);
-                    glib::Propagation::Stop
-                }
-            ))),
-        ));
-        shortcuts.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("<Control>b"),
-            Some(gtk::CallbackAction::new(clone!(
-                #[weak]
-                this,
-                #[upgrade_or]
-                glib::Propagation::Proceed,
-                move |_, _| {
-                    let button = &this.sidebar_button;
-                    button.set_active(!button.is_active());
-                    glib::Propagation::Stop
-                }
-            ))),
-        ));
-        self.page.add_controller(shortcuts);
+        self.page.add_controller(escape);
         // Picks up notes restored on the deleted notes page.
         self.page.connect_showing(clone!(
             #[weak]
@@ -398,8 +343,24 @@ impl NotesPage {
         &self.window
     }
 
-    pub fn focus_search(&self) {
+    pub fn new_note(self: &Rc<Self>) {
+        self.open_editor(None);
+    }
+
+    pub fn toggle_sidebar(&self) {
+        self.split.set_show_sidebar(!self.split.shows_sidebar());
+    }
+
+    pub fn open_search(&self) {
+        self.search_revealer.set_reveal_child(true);
         self.search.grab_focus();
+    }
+
+    /// Hides the search and shows every note again.
+    fn close_search(&self) {
+        self.search.set_text("");
+        self.search_revealer.set_reveal_child(false);
+        self.grid.grab_focus();
     }
 
     pub fn toast(&self, message: &str) {

@@ -56,9 +56,7 @@ impl TagInput {
             .row_spacing(6)
             .hexpand(true)
             .build();
-        let root = gtk::Box::builder()
-            .css_classes(["card", "details-card", "tag-input"])
-            .build();
+        let root = gtk::Box::builder().css_classes(["tag-input"]).build();
         root.append(&chips);
 
         let menu_list = gtk::ListBox::builder()

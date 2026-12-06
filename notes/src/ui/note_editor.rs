@@ -8,13 +8,13 @@ use std::rc::{Rc, Weak};
 use adw::prelude::*;
 use gtk::glib::{self, clone};
 
-use super::text::{
-    TAB_WIDTH_CHARS, set_tab_width, trim_pasted_text_in_entry, trim_pasted_text_in_view,
-};
 use super::markdown_input::assist_typing;
 use super::note_view::{SEARCH_WIDTH, find_matches};
 use super::notes::NotesPage;
 use super::tag_input::TagInput;
+use super::text::{
+    TAB_WIDTH_CHARS, set_tab_width, trim_pasted_text_in_entry, trim_pasted_text_in_view,
+};
 use crate::model::Note;
 
 /// How often unsaved changes are saved.
@@ -33,7 +33,7 @@ pub struct NoteEditor {
     back_button: gtk::Button,
     delete_button: gtk::Button,
     save_button: gtk::Button,
-    title_row: adw::EntryRow,
+    title_entry: gtk::Entry,
     detail_view: gtk::TextView,
     detail_buffer: gtk::TextBuffer,
     tag_input: Rc<TagInput>,
@@ -80,24 +80,17 @@ impl NoteEditor {
         header.pack_end(&save_button);
         header.pack_end(&delete_button);
 
-        let title_row = adw::EntryRow::builder().title("Title").build();
-        let title_list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .css_classes(["boxed-list"])
-            .margin_bottom(6)
+        let title_entry = gtk::Entry::builder()
+            .placeholder_text("Title")
+            .has_frame(false)
+            .css_classes(["note-title-entry"])
             .build();
-        title_list.append(&title_row);
-        if let Some(text) = title_row
+        if let Some(text) = title_entry
             .delegate()
             .and_then(|d| d.downcast::<gtk::Text>().ok())
         {
             trim_pasted_text_in_entry(&text);
         }
-        let detail_heading = gtk::Label::builder()
-            .label("Details")
-            .xalign(0.0)
-            .css_classes(["heading"])
-            .build();
         let detail_view = gtk::TextView::builder()
             .monospace(true)
             .wrap_mode(gtk::WrapMode::WordChar)
@@ -122,28 +115,36 @@ impl NoteEditor {
             .vexpand(true)
             .child(&detail_view)
             .build();
-        // Styled like the boxed title row above it.
-        detail_scroller.add_css_class("card");
-        detail_scroller.add_css_class("details-card");
+        // GtkTextView has no placeholder, so a label over its first line stands in for one
+        // while the note is empty. Its margins match the text view's.
+        let detail_placeholder = gtk::Label::builder()
+            .label("Write your note in Markdown")
+            .halign(gtk::Align::Start)
+            .valign(gtk::Align::Start)
+            .margin_top(12)
+            .margin_start(12)
+            .can_target(false)
+            .css_classes(["note-editor", "dim-label"])
+            .build();
+        detail_buffer
+            .bind_property("text", &detail_placeholder, "visible")
+            .transform_to(|_, text: String| Some(text.is_empty()))
+            .sync_create()
+            .build();
+        let detail_overlay = gtk::Overlay::builder().child(&detail_scroller).build();
+        detail_overlay.add_overlay(&detail_placeholder);
 
         let editor = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(12)
-            .build();
-        let tags_heading = gtk::Label::builder()
-            .label("Tags")
-            .xalign(0.0)
-            .css_classes(["heading"])
             .build();
         let tag_input = TagInput::new(
             notes,
             note.as_ref().map(|n| n.tags.clone()).unwrap_or_default(),
         );
 
-        editor.append(&title_list);
-        editor.append(&detail_heading);
-        editor.append(&detail_scroller);
-        editor.append(&tags_heading);
+        editor.append(&title_entry);
+        editor.append(&detail_overlay);
         editor.append(tag_input.widget());
         let clamp = adw::Clamp::builder()
             .maximum_size(900)
@@ -212,7 +213,7 @@ impl NoteEditor {
             .build();
 
         if let Some(note) = &note {
-            title_row.set_text(note.title.as_deref().unwrap_or_default());
+            title_entry.set_text(note.title.as_deref().unwrap_or_default());
             // Loading the note isn't an edit that Ctrl+Z should undo.
             detail_buffer.begin_irreversible_action();
             detail_buffer.set_text(&note.detail);
@@ -227,7 +228,7 @@ impl NoteEditor {
             back_button,
             delete_button,
             save_button,
-            title_row,
+            title_entry,
             detail_view,
             detail_buffer,
             tag_input,
@@ -263,7 +264,7 @@ impl NoteEditor {
             this,
             move |_| this.confirm_delete()
         ));
-        self.title_row.connect_changed(clone!(
+        self.title_entry.connect_changed(clone!(
             #[weak]
             this,
             move |_| this.update_state()
@@ -273,7 +274,7 @@ impl NoteEditor {
             this,
             move || this.update_state()
         ));
-        self.title_row.connect_entry_activated(clone!(
+        self.title_entry.connect_activate(clone!(
             #[weak]
             this,
             move |_| {
@@ -350,7 +351,7 @@ impl NoteEditor {
                 if this.note.borrow().is_some() {
                     this.detail_view.grab_focus();
                 } else {
-                    this.title_row.grab_focus();
+                    this.title_entry.grab_focus();
                 }
             }
         ));
@@ -472,7 +473,7 @@ impl NoteEditor {
     /// The title (`None` when blank), detail and tag ids as currently edited. Both lists of
     /// tags are sorted by name, so they compare equal when the same tags are chosen.
     fn edited_content(&self) -> (Option<String>, String, Vec<i64>) {
-        let title = self.title_row.text();
+        let title = self.title_entry.text();
         let title = Some(title.trim())
             .filter(|t| !t.is_empty())
             .map(str::to_owned);
@@ -487,7 +488,7 @@ impl NoteEditor {
     }
 
     fn has_title(&self) -> bool {
-        !self.title_row.text().trim().is_empty()
+        !self.title_entry.text().trim().is_empty()
     }
 
     /// Whether the note has a title, or has nothing unsaved that would need one. If not, says
@@ -499,7 +500,7 @@ impl NoteEditor {
         if let Some(notes) = self.notes.upgrade() {
             notes.toast("A note needs a title");
         }
-        self.title_row.grab_focus();
+        self.title_entry.grab_focus();
         false
     }
 
@@ -515,9 +516,9 @@ impl NoteEditor {
         let has_title = self.has_title();
         self.save_button.set_sensitive(dirty && has_title);
         if has_title || self.is_blank_new_note() {
-            self.title_row.remove_css_class("error");
+            self.title_entry.remove_css_class("error");
         } else {
-            self.title_row.add_css_class("error");
+            self.title_entry.add_css_class("error");
         }
         self.delete_button.set_visible(saved);
         self.window_title

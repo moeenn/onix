@@ -7,12 +7,12 @@ use adw::prelude::*;
 use gtk::gio;
 use gtk::glib::{self, clone};
 
-use super::text::format_time;
 use super::note_view::NoteView;
 use super::notes::{
     card_grid, delete_key_controller, display_title, focus_card_near, grid_cards, note_card,
 };
 use super::pointer;
+use super::text::format_time;
 use crate::db::Store;
 use crate::model::Note;
 
