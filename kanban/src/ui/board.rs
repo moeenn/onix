@@ -130,6 +130,7 @@ pub struct Board {
     archived_tickets: RefCell<Option<Rc<ArchivedTicketsPage>>>,
     deleted_tickets: RefCell<Option<Rc<DeletedTicketsPage>>>,
     search: gtk::SearchEntry,
+    search_bar: gtk::Box,
     /// Scrolls the columns sideways.
     scroller: gtk::ScrolledWindow,
     columns: Vec<Column>,
@@ -160,11 +161,13 @@ impl Board {
 
         // GtkSearchEntry emits `search-changed` only after `search-delay` ms without typing.
         let search = gtk::SearchEntry::builder()
-            .placeholder_text("Press / to search tickets")
+            .placeholder_text("Search tickets")
             .search_delay(SEARCH_DEBOUNCE_MS)
             .hexpand(true)
             .build();
+        // Hidden until "/" is pressed.
         let search_bar = gtk::Box::builder()
+            .visible(false)
             .margin_start(12)
             .margin_end(12)
             .margin_top(6)
@@ -180,12 +183,12 @@ impl Board {
             .child(&gtk::Label::new(Some("⋯")))
             .menu_model(&menu)
             .tooltip_text("More")
-            .margin_start(6)
+            .css_classes(["flat"])
             .build();
         menu_button.set_cursor_from_name(Some("pointer"));
         pointer::set_on_menu_items(menu_button.popover());
         pointer::mark_destructive_menu_items(menu_button.popover(), &["Deleted Tickets"]);
-        search_bar.append(&menu_button);
+        header.pack_end(&menu_button);
 
         let columns: Vec<Column> = Status::ALL.into_iter().map(Column::new).collect();
         let board_box = gtk::Box::builder()
@@ -229,6 +232,7 @@ impl Board {
             archived_tickets: RefCell::default(),
             deleted_tickets: RefCell::default(),
             search: search.clone(),
+            search_bar,
             scroller: board_scroller,
             columns,
             query: RefCell::default(),
@@ -259,7 +263,11 @@ impl Board {
                 board.apply_filter();
             }
         ));
-        search.connect_stop_search(|entry| entry.set_text(""));
+        search.connect_stop_search(clone!(
+            #[weak]
+            board,
+            move |_| board.hide_search()
+        ));
 
         // Bubble phase, so a "/" typed into a text field still reaches that field first.
         let shortcuts = gtk::ShortcutController::new();
@@ -272,6 +280,23 @@ impl Board {
                 glib::Propagation::Proceed,
                 move |_, _| {
                     board.focus_search();
+                    glib::Propagation::Stop
+                }
+            ))),
+        ));
+        // For Escape pressed outside the search entry, which handles it itself.
+        shortcuts.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("Escape"),
+            Some(gtk::CallbackAction::new(clone!(
+                #[weak]
+                board,
+                #[upgrade_or]
+                glib::Propagation::Proceed,
+                move |_, _| {
+                    if !board.search_bar.is_visible() {
+                        return glib::Propagation::Proceed;
+                    }
+                    board.hide_search();
                     glib::Propagation::Stop
                 }
             ))),
@@ -391,8 +416,20 @@ impl Board {
         *self.deleted_tickets.borrow_mut() = Some(page);
     }
 
+    /// Shows the search bar and focuses its entry.
     pub fn focus_search(&self) {
+        self.search_bar.set_visible(true);
         self.search.grab_focus();
+    }
+
+    /// Clears the search and hides the search bar, moving the focus onto the board if it was
+    /// in the search entry.
+    fn hide_search(&self) {
+        if self.search.has_focus() || self.search.focus_child().is_some() {
+            self.scroller.child_focus(gtk::DirectionType::TabForward);
+        }
+        self.search.set_text("");
+        self.search_bar.set_visible(false);
     }
 
     pub fn toast(&self, message: &str) {

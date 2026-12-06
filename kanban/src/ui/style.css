@@ -51,7 +51,7 @@ dialog.alert .response-area > button {
 }
 
 .ticket {
-  padding: 14px 16px;
+  padding: 17px 16px;
 }
 
 .ticket-title {
@@ -159,7 +159,7 @@ checkbutton.md-task check:checked {
 }
 
 .project-card {
-  padding: 6px 6px 6px 16px;
+  padding: 9px 6px 9px 16px;
 }
 
 /* Menu options that delete something; see `pointer::mark_destructive_menu_items`. */

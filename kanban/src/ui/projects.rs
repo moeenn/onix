@@ -20,9 +20,9 @@ pub struct ProjectsPage {
     window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
     page: adw::NavigationPage,
-    new_button: adw::SplitButton,
+    new_button: gtk::Button,
     empty_new_button: gtk::Button,
-    /// Pushed on top of this page from the "New Project" button's menu.
+    /// Pushed on top of this page from the header bar's menu.
     _deleted: Rc<DeletedProjectsPage>,
     /// Shows either the "cards" grid or the "empty" status page.
     content: gtk::Stack,
@@ -50,19 +50,25 @@ impl ProjectsPage {
             Some(&deleted_projects::PAGE_TAG.to_variant()),
         );
         menu.append_item(&deleted_item);
-        let new_button = adw::SplitButton::builder()
+        let new_button = gtk::Button::builder()
             .label("New Project")
             .tooltip_text("Add a project (Ctrl+N)")
-            .dropdown_tooltip("More")
-            .menu_model(&menu)
             .css_classes(["suggested-action"])
             .build();
-        // Also covers the split button's drop-down half.
         new_button.set_cursor_from_name(Some("pointer"));
-        pointer::set_on_menu_items(new_button.popover());
-        pointer::mark_destructive_menu_items(new_button.popover(), &["Deleted Projects"]);
+        // A text label rather than an icon, so the button shows regardless of icon theme.
+        let menu_button = gtk::MenuButton::builder()
+            .child(&gtk::Label::new(Some("⋯")))
+            .menu_model(&menu)
+            .tooltip_text("More")
+            .css_classes(["flat"])
+            .build();
+        menu_button.set_cursor_from_name(Some("pointer"));
+        pointer::set_on_menu_items(menu_button.popover());
+        pointer::mark_destructive_menu_items(menu_button.popover(), &["Deleted Projects"]);
         let header = adw::HeaderBar::new();
         header.pack_start(&new_button);
+        header.pack_end(&menu_button);
 
         let grid = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
