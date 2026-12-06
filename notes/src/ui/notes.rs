@@ -1,7 +1,7 @@
 //! Grid of note cards with a search bar and a sidebar of tags to filter them by, and the note
 //! view and editor pushed on top of it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -56,6 +56,8 @@ pub struct NotesPage {
     /// Card widgets in the grid's order, paired with the note they show.
     entries: RefCell<Vec<(gtk::FlowBoxChild, Note)>>,
     query: RefCell<String>,
+    /// Id of the note last opened from the cards, whose card is focused on returning to them.
+    opened: Cell<Option<i64>>,
     /// Kept while pushed, so its handlers stay alive.
     view: RefCell<Option<Rc<NoteView>>>,
     /// Kept while pushed, so its handlers stay alive.
@@ -220,6 +222,7 @@ impl NotesPage {
             grid,
             entries: RefCell::default(),
             query: RefCell::default(),
+            opened: Cell::default(),
             view: RefCell::default(),
             editor: RefCell::default(),
         });
@@ -289,6 +292,12 @@ impl NotesPage {
             #[weak]
             this,
             move |_| this.refresh()
+        ));
+        // The cards were rebuilt while showing, so the focus is on none of them.
+        self.page.connect_shown(clone!(
+            #[weak]
+            this,
+            move |_| this.focus_opened_card()
         ));
         self.grid.connect_child_activated(clone!(
             #[weak]
@@ -360,7 +369,9 @@ impl NotesPage {
     fn close_search(&self) {
         self.search.set_text("");
         self.search_revealer.set_reveal_child(false);
-        self.grid.grab_focus();
+        // Not `grab_focus`, which would leave the grid's keyboard cursor behind; see
+        // `focus_card`.
+        self.grid.child_focus(gtk::DirectionType::TabForward);
     }
 
     pub fn toast(&self, message: &str) {
@@ -384,6 +395,7 @@ impl NotesPage {
         match self.load_note(id) {
             Ok(note) => {
                 self.navigation.pop_to_page(&self.page);
+                self.opened.set(Some(id));
                 let view = NoteView::new(self, note);
                 self.navigation.push(view.page());
                 *self.view.borrow_mut() = Some(view);
@@ -398,7 +410,24 @@ impl NotesPage {
     /// Shows the editor for `note`, or for a new note, on top of the note cards.
     fn open_editor(self: &Rc<Self>, note: Option<Note>) {
         self.navigation.pop_to_page(&self.page);
+        self.opened.set(note.as_ref().map(|note| note.id));
         self.push_editor(note);
+    }
+
+    /// Focuses the card of the note last opened from the cards, if it is still shown.
+    fn focus_opened_card(&self) {
+        let Some(id) = self.opened.take() else {
+            return;
+        };
+        let card = self
+            .entries
+            .borrow()
+            .iter()
+            .find(|(card, note)| note.id == id && card.is_visible())
+            .map(|(card, _)| card.clone());
+        if let Some(card) = card {
+            focus_card(&card);
+        }
     }
 
     /// Shows the editor for `note`, or for a new note, on top of the visible page.
@@ -787,9 +816,16 @@ pub fn focus_card_near(cards: &[gtk::FlowBoxChild], index: usize) {
     let card = after.or_else(|| cards.iter().take(index).rev().find(|c| c.is_visible()));
     if let Some(card) = card.cloned() {
         glib::idle_add_local_once(move || {
-            card.grab_focus();
+            focus_card(&card);
         });
     }
+}
+
+/// Focuses `card` and moves the grid's keyboard cursor to it. `grab_focus` alone leaves the
+/// cursor on the card it was on, which may since have been removed: GTK doesn't clear it, and
+/// the arrow keys then read the freed card and crash.
+pub fn focus_card(card: &gtk::FlowBoxChild) {
+    card.child_focus(gtk::DirectionType::TabForward);
 }
 
 /// A card with the note's title, a `meta` caption (if given), and a menu of `menu`'s

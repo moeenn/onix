@@ -105,7 +105,9 @@ checkbutton.md-task check:checked {
 }
 
 /* Floats over the note, so it gets a shadow to stand apart from the text below. */
+/* Opaque, unlike a card, so the note's copy button doesn't show through. */
 .note-search {
+  background-color: @popover_bg_color;
   padding: 6px 10px 6px 6px;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
 }

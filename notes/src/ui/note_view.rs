@@ -53,6 +53,11 @@ pub struct NoteView {
     search_bar: gtk::Revealer,
     search: gtk::SearchEntry,
     match_count: gtk::Label,
+    /// The page's shortcuts, added to the window while the page is mapped, since the page only
+    /// sees keys while something in it has the focus, and at times nothing does.
+    shortcuts: gtk::ShortcutController,
+    /// Shortcuts that run before the focused widget sees the key.
+    capture_shortcuts: gtk::ShortcutController,
     note: RefCell<Note>,
 }
 
@@ -202,7 +207,10 @@ impl NoteView {
             .build();
         search_box.append(&search);
         search_box.append(&match_count);
+        // Hidden while closed: a closed revealer keeps its size, and would take the clicks
+        // meant for the copy button beneath it.
         let search_bar = gtk::Revealer::builder()
+            .visible(false)
             .transition_type(gtk::RevealerTransitionType::Crossfade)
             .halign(gtk::Align::End)
             .valign(gtk::Align::Start)
@@ -243,6 +251,8 @@ impl NoteView {
             search_bar,
             search,
             match_count,
+            shortcuts: gtk::ShortcutController::new(),
+            capture_shortcuts: gtk::ShortcutController::new(),
             note: RefCell::new(note),
         });
         this.connect_signals();
@@ -311,8 +321,7 @@ impl NoteView {
         ));
 
         // Bubble phase, so an "e" typed into the search entry still reaches the entry first.
-        let shortcuts = gtk::ShortcutController::new();
-        shortcuts.add_shortcut(gtk::Shortcut::new(
+        self.shortcuts.add_shortcut(gtk::Shortcut::new(
             gtk::ShortcutTrigger::parse_string("<Control>e|e"),
             Some(gtk::CallbackAction::new(clone!(
                 #[weak]
@@ -320,7 +329,7 @@ impl NoteView {
                 #[upgrade_or]
                 glib::Propagation::Proceed,
                 move |_, _| {
-                    if this.deleted.is_some() {
+                    if this.deleted.is_some() || !this.takes_keys() {
                         return glib::Propagation::Proceed;
                     }
                     this.edit();
@@ -328,35 +337,29 @@ impl NoteView {
                 }
             ))),
         ));
-        shortcuts.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("<Alt>Left"),
-            Some(gtk::CallbackAction::new(clone!(
-                #[weak]
-                this,
-                #[upgrade_or]
-                glib::Propagation::Proceed,
-                move |_, _| {
-                    this.go_back();
-                    glib::Propagation::Stop
-                }
-            ))),
-        ));
-        // Bubble phase too, so Ctrl+C in the search entry or a label with a selection copies
-        // that text instead.
-        shortcuts.add_shortcut(gtk::Shortcut::new(
+
+        self.capture_shortcuts
+            .set_propagation_phase(gtk::PropagationPhase::Capture);
+        // Capture phase, so a selectable label without a selection doesn't swallow Ctrl+C;
+        // a label or the search entry with selected text still copies that text instead.
+        self.capture_shortcuts.add_shortcut(gtk::Shortcut::new(
             gtk::ShortcutTrigger::parse_string("<Control>c"),
             Some(gtk::CallbackAction::new(clone!(
                 #[weak]
                 this,
                 #[upgrade_or]
                 glib::Propagation::Proceed,
-                move |_, _| {
+                move |widget, _| {
+                    let focus = widget.root().and_then(|root| root.focus());
+                    if !this.takes_keys() || has_selected_text(focus.as_ref()) {
+                        return glib::Propagation::Proceed;
+                    }
                     this.copy_to_clipboard();
                     glib::Propagation::Stop
                 }
             ))),
         ));
-        shortcuts.add_shortcut(gtk::Shortcut::new(
+        self.capture_shortcuts.add_shortcut(gtk::Shortcut::new(
             gtk::ShortcutTrigger::parse_string("<Control>f"),
             Some(gtk::CallbackAction::new(clone!(
                 #[weak]
@@ -364,18 +367,34 @@ impl NoteView {
                 #[upgrade_or]
                 glib::Propagation::Proceed,
                 move |_, _| {
+                    if !this.takes_keys() {
+                        return glib::Propagation::Proceed;
+                    }
                     this.open_search();
                     glib::Propagation::Stop
                 }
             ))),
         ));
-        self.page.add_controller(shortcuts);
-
-        // Capture phase, so Escape closes an open search, rather than going back, wherever the
-        // focus is on the page.
-        let escape = gtk::ShortcutController::new();
-        escape.set_propagation_phase(gtk::PropagationPhase::Capture);
-        escape.add_shortcut(gtk::Shortcut::new(
+        // Capture phase too, so the navigation view, which ignores Alt+Left for a page that
+        // can't be popped, doesn't swallow it first.
+        self.capture_shortcuts.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("<Alt>Left"),
+            Some(gtk::CallbackAction::new(clone!(
+                #[weak]
+                this,
+                #[upgrade_or]
+                glib::Propagation::Proceed,
+                move |_, _| {
+                    if !this.takes_keys() {
+                        return glib::Propagation::Proceed;
+                    }
+                    this.go_back();
+                    glib::Propagation::Stop
+                }
+            ))),
+        ));
+        // Escape closes an open search, rather than going back, wherever the focus is.
+        self.capture_shortcuts.add_shortcut(gtk::Shortcut::new(
             gtk::ShortcutTrigger::parse_string("Escape"),
             Some(gtk::CallbackAction::new(clone!(
                 #[weak]
@@ -383,6 +402,9 @@ impl NoteView {
                 #[upgrade_or]
                 glib::Propagation::Proceed,
                 move |_, _| {
+                    if !this.takes_keys() {
+                        return glib::Propagation::Proceed;
+                    }
                     if this.search_bar.reveals_child() {
                         this.close_search();
                     } else {
@@ -392,7 +414,34 @@ impl NoteView {
                 }
             ))),
         ));
-        self.page.add_controller(escape);
+        self.page.connect_map(clone!(
+            #[weak]
+            this,
+            move |page| {
+                if let Some(root) = page.root() {
+                    root.add_controller(this.shortcuts.clone());
+                    root.add_controller(this.capture_shortcuts.clone());
+                }
+            }
+        ));
+        self.page.connect_unmap(clone!(
+            #[weak]
+            this,
+            move |_| {
+                for shortcuts in [&this.shortcuts, &this.capture_shortcuts] {
+                    if let Some(widget) = shortcuts.widget() {
+                        widget.remove_controller(shortcuts);
+                    }
+                }
+            }
+        ));
+
+        // Hides the closed search once it has faded out, so it stops taking clicks.
+        self.search_bar.connect_child_revealed_notify(|search_bar| {
+            if !search_bar.is_child_revealed() {
+                search_bar.set_visible(false);
+            }
+        });
 
         self.search.connect_search_changed(clone!(
             #[weak]
@@ -418,7 +467,18 @@ impl NoteView {
         }
     }
 
+    /// Whether keys pressed in the window are for this page, rather than a dialog over it.
+    fn takes_keys(&self) -> bool {
+        self.page.is_mapped()
+            && self
+                .page
+                .root()
+                .and_downcast::<adw::ApplicationWindow>()
+                .is_none_or(|window| window.visible_dialog().is_none())
+    }
+
     fn open_search(&self) {
+        self.search_bar.set_visible(true);
         self.search_bar.set_reveal_child(true);
         self.search.grab_focus();
     }
@@ -612,6 +672,20 @@ pub(super) fn disable_checkboxes(widget: &gtk::Widget) {
             disable_checkboxes(&current);
         }
         child = current.next_sibling();
+    }
+}
+
+/// Whether `widget` is a label or text field with some of its text selected.
+fn has_selected_text(widget: Option<&gtk::Widget>) -> bool {
+    let Some(widget) = widget else {
+        return false;
+    };
+    if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+        label.selection_bounds().is_some()
+    } else if let Some(editable) = widget.dynamic_cast_ref::<gtk::Editable>() {
+        editable.selection_bounds().is_some()
+    } else {
+        false
     }
 }
 
