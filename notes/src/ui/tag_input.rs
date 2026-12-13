@@ -1,5 +1,6 @@
 //! Field for picking a note's tags: the chosen tags show as removable chips, and typing shows
-//! a menu above the field of the stored tags that match, or offers to create a new one.
+//! a menu above the field of the stored tags that match. New tags are only added from the
+//! sidebar of the note cards.
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -13,14 +14,9 @@ use crate::model::{Tag, is_tag_char};
 
 /// How many matching tags the menu lists at most.
 const MAX_SUGGESTIONS: usize = 8;
-
-/// A choice in the menu.
-#[derive(Clone)]
-enum Suggestion {
-    Existing(Tag),
-    /// Creates a tag with the typed name.
-    Create(String),
-}
+/// How long typing has to pause before the menu looks up matching tags, showing a loader
+/// meanwhile.
+const LOOKUP_DELAY_MS: u64 = 150;
 
 pub struct TagInput {
     /// For the chips' remove buttons.
@@ -33,7 +29,9 @@ pub struct TagInput {
     menu: gtk::Popover,
     menu_list: gtk::ListBox,
     /// The menu's choices, in the order of its rows.
-    suggestions: RefCell<Vec<Suggestion>>,
+    suggestions: RefCell<Vec<Tag>>,
+    /// The pending lookup of the tags matching the typed text.
+    lookup: RefCell<Option<glib::SourceId>>,
     /// The chosen tags, by name.
     tags: RefCell<Vec<Tag>>,
     on_changed: RefCell<Option<Box<dyn Fn()>>>,
@@ -92,6 +90,7 @@ impl TagInput {
             menu,
             menu_list,
             suggestions: RefCell::default(),
+            lookup: RefCell::default(),
             tags: RefCell::new(tags),
             on_changed: RefCell::default(),
         });
@@ -105,7 +104,7 @@ impl TagInput {
         self.entry.connect_changed(clone!(
             #[weak]
             this,
-            move |_| this.update_menu()
+            move |_| this.on_text_changed()
         ));
         self.menu_list.connect_row_activated(clone!(
             #[weak]
@@ -163,6 +162,7 @@ impl TagInput {
 
     /// Hides the menu. Whether it was showing.
     pub fn close_menu(&self) -> bool {
+        self.cancel_lookup();
         let shown = self.menu.is_visible();
         self.menu.popdown();
         shown
@@ -182,6 +182,11 @@ impl TagInput {
             gdk::Key::Down | gdk::Key::KP_Down if open => self.move_selection(1),
             gdk::Key::Up | gdk::Key::KP_Up if open => self.move_selection(-1),
             gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::Tab if open => {
+                // Still showing the loader, so look up the matches now rather than lose the key.
+                if self.lookup.borrow().is_some() {
+                    self.cancel_lookup();
+                    self.update_menu();
+                }
                 let selected = self
                     .menu_list
                     .selected_row()
@@ -215,12 +220,56 @@ impl TagInput {
         }
     }
 
-    /// Lists the tags matching the typed text, best match first, and offers to create the
-    /// typed tag when none is named exactly that.
+    /// When typing starts, opens the menu with a loader right away and fills it with the
+    /// matching tags once typing pauses. While the menu shows tags, updates them in place, so
+    /// the menu doesn't change size, and with that flicker, on every key.
+    fn on_text_changed(&self) {
+        let loading = self.lookup.borrow().is_some();
+        self.cancel_lookup();
+        if self.entry.text().is_empty() {
+            self.suggestions.borrow_mut().clear();
+            self.menu.popdown();
+            return;
+        }
+        if self.menu.is_visible() && !loading {
+            self.update_menu();
+            return;
+        }
+        if !loading {
+            self.suggestions.borrow_mut().clear();
+            // Text rather than a spinner: GTK closes the menu when a spinner in it, gtk's or
+            // libadwaita's, is replaced by the matches.
+            let loader = gtk::Label::builder()
+                .label("Searching…")
+                .xalign(0.0)
+                .css_classes(["dim-label"])
+                .build();
+            self.show_rows([loader.upcast()]);
+        }
+        let weak = self.this.clone();
+        let id = glib::timeout_add_local_once(
+            std::time::Duration::from_millis(LOOKUP_DELAY_MS),
+            move || {
+                if let Some(this) = weak.upgrade() {
+                    // Already ran, so not to be removed.
+                    this.lookup.take();
+                    this.update_menu();
+                }
+            },
+        );
+        *self.lookup.borrow_mut() = Some(id);
+    }
+
+    fn cancel_lookup(&self) {
+        if let Some(id) = self.lookup.take() {
+            id.remove();
+        }
+    }
+
+    /// Lists the stored tags matching the typed text, best match first, or says none do.
     fn update_menu(&self) {
         let query = self.entry.text().to_string();
         if query.is_empty() {
-            self.suggestions.borrow_mut().clear();
             self.menu.popdown();
             return;
         }
@@ -235,8 +284,6 @@ impl TagInput {
             }
         };
         let chosen = self.tags.borrow();
-        let exists = stored.iter().any(|t| t.name.eq_ignore_ascii_case(&query))
-            || chosen.iter().any(|t| t.name.eq_ignore_ascii_case(&query));
         let mut matches: Vec<(i32, Tag)> = stored
             .into_iter()
             .filter(|tag| !chosen.iter().any(|c| c.id == tag.id))
@@ -245,64 +292,70 @@ impl TagInput {
         drop(chosen);
         // Stable, so equal scores stay in name order.
         matches.sort_by_key(|(score, _)| -score);
-        let mut suggestions: Vec<Suggestion> = matches
+        let suggestions: Vec<Tag> = matches
             .into_iter()
             .take(MAX_SUGGESTIONS)
-            .map(|(_, tag)| Suggestion::Existing(tag))
+            .map(|(_, tag)| tag)
             .collect();
-        if !exists {
-            suggestions.push(Suggestion::Create(query));
-        }
-
-        self.menu_list.remove_all();
-        for suggestion in &suggestions {
-            let label = match suggestion {
-                Suggestion::Existing(tag) => gtk::Label::new(Some(&tag.name)),
-                Suggestion::Create(name) => {
-                    let label = gtk::Label::new(Some(&format!("Create tag “{name}”")));
-                    label.add_css_class("dim-label");
-                    label
-                }
-            };
-            label.set_xalign(0.0);
-            let row = gtk::ListBoxRow::builder()
-                .child(&label)
-                .focusable(false)
-                .build();
-            row.set_cursor_from_name(Some("pointer"));
-            self.menu_list.append(&row);
-        }
+        let found = !suggestions.is_empty();
+        let rows: Vec<gtk::Widget> = suggestions
+            .iter()
+            .map(|tag| {
+                gtk::Label::builder()
+                    .label(&tag.name)
+                    .xalign(0.0)
+                    .build()
+                    .upcast()
+            })
+            .collect();
+        // Before the rows are shown, which can only be chosen when they are suggestions.
         *self.suggestions.borrow_mut() = suggestions;
-        if self.suggestions.borrow().is_empty() {
-            self.menu.popdown();
+
+        if !found {
+            let label = gtk::Label::builder()
+                .label("No matching tags. Add tags from the sidebar.")
+                .xalign(0.0)
+                .wrap(true)
+                .css_classes(["dim-label"])
+                .build();
+            self.show_rows([label.upcast()]);
         } else {
+            self.show_rows(rows);
             self.menu_list
                 .select_row(self.menu_list.row_at_index(0).as_ref());
-            // As wide as the entry it lists tags for.
-            self.menu_list.set_size_request(self.entry.width(), -1);
+        }
+    }
+
+    /// Shows the menu with a row for each of `children`. Only rows for the suggestions can be
+    /// chosen; others, such as the loader, are shown while there are none.
+    fn show_rows(&self, children: impl IntoIterator<Item = gtk::Widget>) {
+        let choosable = !self.suggestions.borrow().is_empty();
+        self.menu_list.remove_all();
+        for child in children {
+            let row = gtk::ListBoxRow::builder()
+                .child(&child)
+                .focusable(false)
+                .activatable(choosable)
+                .selectable(choosable)
+                .build();
+            if choosable {
+                row.set_cursor_from_name(Some("pointer"));
+            }
+            self.menu_list.append(&row);
+        }
+        // As wide as the entry it lists tags for.
+        self.menu_list.set_size_request(self.entry.width(), -1);
+        // Popping up again while shown can briefly take the focus from the entry, which
+        // closes the menu.
+        if !self.menu.is_visible() {
             self.menu.popup();
         }
     }
 
-    /// Adds the menu's `index`th choice, creating the tag first if needed.
+    /// Adds the menu's `index`th choice.
     fn choose(&self, index: usize) {
-        let Some(suggestion) = self.suggestions.borrow().get(index).cloned() else {
+        let Some(tag) = self.suggestions.borrow().get(index).cloned() else {
             return;
-        };
-        let tag = match suggestion {
-            Suggestion::Existing(tag) => tag,
-            Suggestion::Create(name) => {
-                let Some(notes) = self.notes.upgrade() else {
-                    return;
-                };
-                match notes.create_tag(&name) {
-                    Ok(tag) => tag,
-                    Err(e) => {
-                        notes.toast(&format!("Could not create tag: {e}"));
-                        return;
-                    }
-                }
-            }
         };
         {
             let mut tags = self.tags.borrow_mut();

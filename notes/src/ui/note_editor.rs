@@ -408,7 +408,8 @@ impl NoteEditor {
                 }
             ))),
         ));
-        // Saves and returns to the note cards, even when opened from the note's view.
+        // With nothing unsaved, returns to the page the editor was opened from, such as the
+        // note's view. Otherwise saves and returns to the note cards, even from the view.
         shortcuts.add_shortcut(gtk::Shortcut::new(
             gtk::ShortcutTrigger::parse_string("<Alt>Left"),
             Some(gtk::CallbackAction::new(clone!(
@@ -417,6 +418,10 @@ impl NoteEditor {
                 #[upgrade_or]
                 glib::Propagation::Proceed,
                 move |_, _| {
+                    if !this.is_dirty() {
+                        this.go_back();
+                        return glib::Propagation::Stop;
+                    }
                     if !this.has_title_or_ask() {
                         return glib::Propagation::Stop;
                     }
@@ -581,7 +586,11 @@ impl NoteEditor {
         self.update_state();
     }
 
+    /// Opens the search, or clears its text if already open.
     fn open_search(&self) {
+        if self.search_bar.reveals_child() {
+            self.search.set_text("");
+        }
         self.search_bar.set_reveal_child(true);
         self.search.grab_focus();
         self.highlight_matches();

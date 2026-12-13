@@ -82,7 +82,7 @@ checkbutton.md-task {
 checkbutton.md-task check {
   min-width: 14px;
   min-height: 14px;
-  margin: 0;
+  margin: 8px 0;
 }
 
 checkbutton.md-task check:checked {
@@ -181,6 +181,31 @@ button.tag-chip-remove:hover {
 
 .tag-sidebar {
   background-color: @sidebar_bg_color;
+}
+
+/* Narrower than libadwaita's sidebar rows, leaving the names more room. */
+.tag-sidebar .navigation-sidebar > row {
+  padding-left: 6px;
+  padding-right: 2px;
+  margin-left: 4px;
+  margin-right: 4px;
+}
+
+/* Only shown on the row under the pointer, or with the keyboard focus in it. */
+.tag-sidebar button.tag-delete {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  opacity: 0;
+}
+
+.tag-sidebar row:hover button.tag-delete,
+.tag-sidebar row:focus-within button.tag-delete {
+  opacity: 1;
+}
+
+.tag-sidebar button.tag-delete:hover {
+  color: @destructive_color;
 }
 
 .tag-sidebar .tag-check {

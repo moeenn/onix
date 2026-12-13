@@ -477,7 +477,11 @@ impl NoteView {
                 .is_none_or(|window| window.visible_dialog().is_none())
     }
 
+    /// Opens the search, or clears its text if already open.
     fn open_search(&self) {
+        if self.search_bar.reveals_child() {
+            self.search.set_text("");
+        }
         self.search_bar.set_visible(true);
         self.search_bar.set_reveal_child(true);
         self.search.grab_focus();

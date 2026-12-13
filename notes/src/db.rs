@@ -64,6 +64,7 @@ pub enum Error {
     /// The file exists but is not a usable notes database.
     Invalid(String),
     NoteNotFound(i64),
+    TagNotFound(i64),
     /// Another tag already has this name.
     DuplicateTagName(String),
     /// The notes of the Onix Kanban database couldn't be moved here.
@@ -77,6 +78,7 @@ impl fmt::Display for Error {
             Error::Sqlite(e) => write!(f, "database error: {e}"),
             Error::Invalid(reason) => write!(f, "not a valid notes database: {reason}"),
             Error::NoteNotFound(id) => write!(f, "note #{id} no longer exists"),
+            Error::TagNotFound(id) => write!(f, "tag #{id} no longer exists"),
             Error::DuplicateTagName(name) => write!(f, "a tag named “{name}” already exists"),
             Error::Kanban(reason) => write!(f, "could not move notes from Onix Kanban: {reason}"),
         }
@@ -434,6 +436,15 @@ impl Store {
         })
     }
 
+    /// Removes a tag for good, taking it off every note that has it, deleted notes included.
+    pub fn delete_tag(&mut self, id: i64) -> Result<()> {
+        let changed = self.conn.execute("DELETE FROM tags WHERE id = ?1", [id])?;
+        if changed == 0 {
+            return Err(Error::TagNotFound(id));
+        }
+        Ok(())
+    }
+
     /// Removes a deleted note from the database for good. Notes that aren't deleted can't
     /// be purged.
     pub fn purge_note(&mut self, id: i64) -> Result<()> {
@@ -670,6 +681,17 @@ mod tests {
             2,
             "but not the tags themselves"
         );
+
+        let note = store
+            .create_note(Some("b"), "", &[work.id, home.id])
+            .unwrap();
+        store.delete_tag(work.id).unwrap();
+        assert_eq!(store.get_note(note.id).unwrap().tags, [home.clone()]);
+        assert_eq!(store.list_tags().unwrap(), [home.clone()]);
+        assert!(matches!(
+            store.delete_tag(work.id),
+            Err(Error::TagNotFound(_))
+        ));
         std::fs::remove_file(path).unwrap();
     }
 

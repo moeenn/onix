@@ -266,6 +266,21 @@ impl NotesPage {
             this,
             move |_, row| this.toggle_tag(row)
         ));
+        // Run by the trash button of each sidebar row, with the row's tag id.
+        let delete_tag = gio::SimpleAction::new("delete-tag", Some(glib::VariantTy::INT64));
+        delete_tag.connect_activate(clone!(
+            #[weak]
+            this,
+            move |_, id| {
+                if let Some(id) = id.and_then(|id| id.get::<i64>()) {
+                    this.confirm_delete_tag(id);
+                }
+            }
+        ));
+        let sidebar_actions = gio::SimpleActionGroup::new();
+        sidebar_actions.add_action(&delete_tag);
+        self.tag_list
+            .insert_action_group("sidebar", Some(&sidebar_actions));
 
         // Capture phase, so Escape closes an open search wherever the focus is on the page.
         let escape = gtk::ShortcutController::new();
@@ -545,6 +560,56 @@ impl NotesPage {
         Ok(tag)
     }
 
+    /// Asks before deleting the tag `id`, which takes it off every note that has it.
+    fn confirm_delete_tag(self: &Rc<Self>, id: i64) {
+        let Some(tag) = self
+            .tags
+            .borrow()
+            .iter()
+            .find(|(_, t)| t.id == id)
+            .map(|(_, t)| t.clone())
+        else {
+            return;
+        };
+        let alert = adw::AlertDialog::new(
+            Some("Delete tag?"),
+            Some(&format!(
+                "“{}” will be removed from every note that has it. This can't be undone.",
+                tag.name
+            )),
+        );
+        alert.add_responses(&[("cancel", "Cancel"), ("delete", "Delete")]);
+        alert.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        alert.set_default_response(Some("cancel"));
+        alert.set_close_response("cancel");
+        alert.connect_map(|alert| pointer::set_on_buttons(alert.upcast_ref()));
+        let this = Rc::clone(self);
+        // As for notes, check the id so no other response can trigger the deletion.
+        alert.connect_response(
+            None,
+            clone!(
+                #[weak]
+                this,
+                move |_, response| {
+                    if response == "delete" {
+                        this.delete_tag(id);
+                    }
+                }
+            ),
+        );
+        alert.present(Some(&self.window));
+    }
+
+    fn delete_tag(self: &Rc<Self>, id: i64) {
+        let result = self.store.borrow_mut().delete_tag(id);
+        match result {
+            Ok(()) => self.toast("Tag deleted"),
+            Err(e) => self.toast(&format!("Could not delete tag: {e}")),
+        }
+        // The cards show the notes' tags, so reload them as well as the sidebar.
+        self.refresh();
+    }
+
     /// Whether `note` has every tag in `tags`.
     fn has_tags(note: &Note, tags: &HashSet<i64>) -> bool {
         tags.iter().all(|id| note.tags.iter().any(|t| t.id == *id))
@@ -701,7 +766,7 @@ impl NotesPage {
     }
 }
 
-/// A sidebar row with the tag's name.
+/// A sidebar row with the tag's name, and a button to delete it that shows on hover.
 fn tag_row(tag: &Tag) -> gtk::ListBoxRow {
     let check = gtk::Label::builder()
         .label("✓")
@@ -713,9 +778,19 @@ fn tag_row(tag: &Tag) -> gtk::ListBoxRow {
         .hexpand(true)
         .ellipsize(gtk::pango::EllipsizeMode::End)
         .build();
-    let content = gtk::Box::builder().spacing(8).build();
+    let delete = gtk::Button::builder()
+        .icon_name("user-trash-symbolic")
+        .tooltip_text(format!("Delete “{}”", tag.name))
+        .valign(gtk::Align::Center)
+        .action_name("sidebar.delete-tag")
+        .action_target(&tag.id.to_variant())
+        .css_classes(["flat", "circular", "tag-delete"])
+        .build();
+    delete.set_cursor_from_name(Some("pointer"));
+    let content = gtk::Box::builder().spacing(6).build();
     content.append(&check);
     content.append(&name);
+    content.append(&delete);
     let row = gtk::ListBoxRow::builder()
         .child(&content)
         .tooltip_text(format!("Show notes tagged “{}”", tag.name))
