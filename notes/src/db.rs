@@ -10,7 +10,7 @@ use crate::model::{Note, Tag};
 
 /// Stored in the SQLite header so notes databases can be told apart from others ("ONXN").
 const APPLICATION_ID: i32 = 0x4F4E_584E;
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 /// The `application_id` of Onix Kanban databases, which held the notes before this app did.
 const KANBAN_APPLICATION_ID: i32 = 0x4F52_4758;
 
@@ -21,7 +21,8 @@ CREATE TABLE notes (
     title      TEXT,
     detail     TEXT    NOT NULL DEFAULT '',
     updated_at TEXT    NOT NULL,
-    deleted_at TEXT
+    deleted_at TEXT,
+    created_at TEXT    NOT NULL
 );
 CREATE TABLE tags (
     id   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -45,6 +46,7 @@ const NOTE_COLUMNS: &[Column] = &[
     ("detail", "TEXT", true, false),
     ("updated_at", "TEXT", true, false),
     ("deleted_at", "TEXT", false, false),
+    ("created_at", "TEXT", true, false),
 ];
 
 const TAG_COLUMNS: &[Column] = &[
@@ -233,9 +235,10 @@ impl Store {
         // Databases from before notes, or after they were dropped, have nothing to move.
         if has_table("notes")? {
             let moved = |e: rusqlite::Error| Error::Kanban(e.to_string());
+            // Onix Kanban doesn't keep creation times, so the last update stands in for them.
             tx.execute(
-                "INSERT INTO main.notes (id, title, detail, updated_at, deleted_at)
-                 SELECT id, title, detail, updated_at, deleted_at FROM kanban.notes",
+                "INSERT INTO main.notes (id, title, detail, created_at, updated_at, deleted_at)
+                 SELECT id, title, detail, updated_at, updated_at, deleted_at FROM kanban.notes",
                 [],
             )
             .map_err(moved)?;
@@ -279,10 +282,10 @@ impl Store {
         Ok(())
     }
 
-    /// Notes that aren't deleted, most recently updated first.
+    /// Notes that aren't deleted, most recently created first.
     pub fn list_notes(&self) -> Result<Vec<Note>> {
         let mut stmt = self.conn.prepare_cached(&format!(
-            "{NOTE_SELECT} WHERE deleted_at IS NULL ORDER BY updated_at DESC, id DESC"
+            "{NOTE_SELECT} WHERE deleted_at IS NULL ORDER BY created_at DESC, id DESC"
         ))?;
         let mut notes = stmt
             .query_map([], note_from_row)?
@@ -338,9 +341,10 @@ impl Store {
         tag_ids: &[i64],
     ) -> Result<Note> {
         let tx = self.conn.transaction()?;
+        let now = Utc::now();
         tx.execute(
-            "INSERT INTO notes (title, detail, updated_at) VALUES (?1, ?2, ?3)",
-            params![title, detail, Utc::now()],
+            "INSERT INTO notes (title, detail, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
+            params![title, detail, now],
         )?;
         let id = tx.last_insert_rowid();
         set_note_tags(&tx, id, tag_ids)?;
@@ -492,6 +496,7 @@ fn note_from_row(row: &Row<'_>) -> rusqlite::Result<Note> {
     })
 }
 
+/// Checks that `conn` is a notes database, first upgrading it if its schema is an older one.
 fn validate(conn: &Connection) -> Result<()> {
     // The first read is where SQLite notices a file that is not a database at all.
     let application_id: i32 = conn
@@ -504,7 +509,7 @@ fn validate(conn: &Connection) -> Result<()> {
     }
 
     let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version != SCHEMA_VERSION {
+    if !(1..=SCHEMA_VERSION).contains(&version) {
         return Err(Error::Invalid(format!(
             "unsupported schema version {version} (expected {SCHEMA_VERSION})"
         )));
@@ -517,9 +522,28 @@ fn validate(conn: &Connection) -> Result<()> {
         )));
     }
 
+    if version < SCHEMA_VERSION {
+        upgrade(conn)?;
+    }
+
     validate_table(conn, "notes", NOTE_COLUMNS)?;
     validate_table(conn, "tags", TAG_COLUMNS)?;
     validate_table(conn, "note_tags", NOTE_TAG_COLUMNS)?;
+    Ok(())
+}
+
+/// Upgrades a version 1 database, which had no creation times, to the current schema. Its
+/// notes' last updates stand in for when they were created.
+fn upgrade(conn: &Connection) -> Result<()> {
+    let failed = |e: rusqlite::Error| Error::Invalid(format!("could not upgrade its schema ({e})"));
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(&format!(
+        "ALTER TABLE notes ADD COLUMN created_at TEXT NOT NULL DEFAULT '';
+         UPDATE notes SET created_at = updated_at;
+         PRAGMA user_version = {SCHEMA_VERSION};"
+    ))
+    .map_err(failed)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -600,12 +624,12 @@ mod tests {
         let ids = |store: &Store| -> Vec<i64> {
             store.list_notes().unwrap().iter().map(|n| n.id).collect()
         };
-        assert_eq!(ids(&store), vec![b.id, a.id], "most recently updated first");
+        assert_eq!(ids(&store), vec![b.id, a.id], "most recently created first");
         let updated = store
             .update_note(a.id, Some("Title"), "changed", None)
             .unwrap();
         assert_eq!(updated.detail, "changed");
-        assert_eq!(ids(&store), vec![a.id, b.id]);
+        assert_eq!(ids(&store), vec![b.id, a.id], "updating doesn't reorder");
 
         store.delete_note(a.id).unwrap();
         assert_eq!(ids(&store), vec![b.id]);
@@ -623,7 +647,7 @@ mod tests {
         assert_eq!(deleted[0].0.id, a.id);
 
         store.restore_note(a.id).unwrap();
-        assert_eq!(ids(&store), vec![a.id, b.id]);
+        assert_eq!(ids(&store), vec![b.id, a.id]);
         store.delete_note(b.id).unwrap();
         store.purge_note(b.id).unwrap();
         assert!(store.list_deleted_notes().unwrap().is_empty());
@@ -695,13 +719,56 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// An Onix Kanban database with a project, a live note with tags and a deleted note. Its
-    /// notes tables are the same as ours.
+    /// Version 1 of our schema, which Onix Kanban's notes tables are the same as.
+    const SCHEMA_V1: &str = "
+        CREATE TABLE notes (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            title      TEXT,
+            detail     TEXT    NOT NULL DEFAULT '',
+            updated_at TEXT    NOT NULL,
+            deleted_at TEXT
+        );
+        CREATE TABLE tags (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+        CREATE UNIQUE INDEX tags_name_unique ON tags (name COLLATE NOCASE);
+        CREATE TABLE note_tags (
+            note_id INTEGER NOT NULL REFERENCES notes (id) ON DELETE CASCADE,
+            tag_id  INTEGER NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
+            PRIMARY KEY (note_id, tag_id)
+        );
+        CREATE INDEX note_tags_tag ON note_tags (tag_id);
+    ";
+
+    #[test]
+    fn upgrades_version_1() {
+        let path = temp_path("v1");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "{SCHEMA_V1}
+                 INSERT INTO notes (title, updated_at)
+                 VALUES ('Old', '2026-01-01 00:00:00+00:00'), ('New', '2026-01-02 00:00:00+00:00');
+                 PRAGMA application_id = {APPLICATION_ID};
+                 PRAGMA user_version = 1;"
+            ))
+            .unwrap();
+
+        let mut store = Store::open(&path).unwrap();
+        let notes = store.list_notes().unwrap();
+        let titles: Vec<_> = notes.iter().map(|n| n.title.as_deref().unwrap()).collect();
+        assert_eq!(titles, ["New", "Old"], "last updates stand in for creation times");
+        let created = store.create_note(Some("Newest"), "", &[]).unwrap();
+        assert_eq!(store.list_notes().unwrap()[0].id, created.id);
+        drop(store);
+        assert_eq!(Store::open(&path).unwrap().list_notes().unwrap().len(), 3);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// An Onix Kanban database with a project, a live note with tags and a deleted note.
     fn kanban_db(path: &Path) {
         Connection::open(path)
             .unwrap()
             .execute_batch(&format!(
-                "{SCHEMA}
+                "{SCHEMA_V1}
                  CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
                  INSERT INTO projects (name) VALUES ('Work');
                  INSERT INTO notes (id, title, detail, updated_at, deleted_at)
@@ -825,7 +892,7 @@ mod tests {
         let kanban = temp_path("foreign-kanban-source");
         Connection::open(&kanban)
             .unwrap()
-            .execute_batch(SCHEMA)
+            .execute_batch(SCHEMA_V1)
             .unwrap();
         assert!(matches!(
             Store::open_moving_from(&path, &kanban),
