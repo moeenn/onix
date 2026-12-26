@@ -13,7 +13,7 @@ use gtk::{gio, glib};
 /// app's windows.
 const APP_ID: &str = "dev.onix.Kanban";
 
-/// Kanban boards for projects and their tickets, stored in `~/.config/onix/data.db`.
+/// Kanban boards for projects and their tickets, stored in `~/.config/onix/kanban.db`.
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {}

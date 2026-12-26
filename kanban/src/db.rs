@@ -10,7 +10,7 @@ use crate::model::{Project, Status, Ticket};
 
 /// Stored in the SQLite header so onix databases can be told apart from others ("ONIX").
 const APPLICATION_ID: i32 = 0x4F52_4758;
-/// 1 and 2 were single-board `project.db` files; 3 is `data.db` with multiple projects;
+/// 1 and 2 were single-board `project.db` files; 3 is `kanban.db` with multiple projects;
 /// 4 makes the names of projects that aren't deleted unique; 5 adds notes; 6 adds ticket
 /// completion and archiving; 7 adds note tags. Notes have since moved to Onix Notes, which
 /// takes them out of this file; their tables stay so it can.
@@ -166,9 +166,9 @@ impl FromSql for Status {
     }
 }
 
-/// `$XDG_CONFIG_HOME/onix/data.db`, normally `~/.config/onix/data.db`.
+/// `$XDG_CONFIG_HOME/onix/kanban.db`, normally `~/.config/onix/kanban.db`.
 pub fn default_path() -> PathBuf {
-    gtk::glib::user_config_dir().join("onix").join("data.db")
+    gtk::glib::user_config_dir().join("onix").join("kanban.db")
 }
 
 const TICKET_SELECT: &str = "SELECT id, title, details, status, created_at, updated_at,
@@ -788,7 +788,7 @@ mod tests {
     fn creates_nested_directory_and_reopens() {
         let dir = std::env::temp_dir().join(format!("onix-test-{}-dir", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("onix").join("data.db");
+        let path = dir.join("onix").join("kanban.db");
 
         let mut store = Store::open(&path).unwrap();
         assert!(store.list_projects().unwrap().is_empty(), "starts empty");

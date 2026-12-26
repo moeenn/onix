@@ -14,7 +14,7 @@ use gtk::{gio, glib};
 const APP_ID: &str = "dev.onix.Notes";
 
 /// Markdown notes with tags, stored in `~/.config/onix/notes.db`. On first run, the notes and
-/// tags of Onix Kanban (`~/.config/onix/data.db`) are moved there.
+/// tags of Onix Kanban (`~/.config/onix/kanban.db`) are moved there.
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {}

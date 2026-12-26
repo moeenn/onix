@@ -108,10 +108,17 @@ pub fn default_path() -> PathBuf {
     gtk::glib::user_config_dir().join("onix").join("notes.db")
 }
 
-/// `$XDG_CONFIG_HOME/onix/data.db`, the Onix Kanban database, where notes were kept before
-/// they moved to this app.
+/// `$XDG_CONFIG_HOME/onix/kanban.db`, the Onix Kanban database, where notes were kept before
+/// they moved to this app. Versions of Onix Kanban that haven't run since it was renamed left
+/// it at `data.db`.
 pub fn kanban_path() -> PathBuf {
-    gtk::glib::user_config_dir().join("onix").join("data.db")
+    let dir = gtk::glib::user_config_dir().join("onix");
+    let path = dir.join("kanban.db");
+    if path.exists() {
+        path
+    } else {
+        dir.join("data.db")
+    }
 }
 
 const NOTE_SELECT: &str = "SELECT id, title, detail, updated_at FROM notes";
