@@ -63,8 +63,8 @@ impl Shell {
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("Onix Notes")
-            .default_width(1100)
-            .default_height(720)
+            .default_width(800)
+            .default_height(800)
             .width_request(600)
             .height_request(400)
             .build();

@@ -191,6 +191,7 @@ impl NotesPage {
             .content(&main_toolbar)
             .min_sidebar_width(f64::from(SIDEBAR_WIDTH))
             .max_sidebar_width(f64::from(SIDEBAR_WIDTH))
+            .show_sidebar(false)
             .build();
 
         let page = adw::NavigationPage::builder()
