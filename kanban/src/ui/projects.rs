@@ -1,426 +1,312 @@
-//! Grid of project cards, with menus for editing and deleting each project.
+//! Grid of project cards, with buttons for editing and deleting each project, and the modal
+//! for adding and renaming projects.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use iced::keyboard::key;
+use iced::widget::{
+    button, column, container, hover, operation, row, scrollable, space, text, text_input,
+};
+use iced::{Element, Fill, Task};
 
-use adw::prelude::*;
-use gtk::glib::{self, clone};
-use gtk::{gdk, gio};
-
-use super::deleted_projects::{self, DeletedProjectsPage};
-use super::{board, is_plain, pointer, project_dialog};
-use crate::db::Store;
+use super::board::{Board, CARD_WIDTH};
+use super::scroll;
+use super::{
+    AlertAction, App, Dialog, Direction, KeyInput, Screen, empty_page, header_bar, style,
+    title_text,
+};
 use crate::model::Project;
 
-/// Tag of the projects page in the navigation view, for returning to it.
-pub const PAGE_TAG: &str = "projects";
+const GRID_SPACING: f32 = 12.0;
+const GRID_PADDING: f32 = 18.0;
+const MAX_COLUMNS: usize = 8;
+const NAME_INPUT: &str = "project-name";
 
-pub struct ProjectsPage {
-    store: Rc<RefCell<Store>>,
-    window: adw::ApplicationWindow,
-    toasts: adw::ToastOverlay,
-    page: adw::NavigationPage,
-    new_button: gtk::Button,
-    empty_new_button: gtk::Button,
-    /// Pushed on top of this page from the header bar's menu.
-    _deleted: Rc<DeletedProjectsPage>,
-    /// Shows either the "cards" grid or the "empty" status page.
-    content: gtk::Stack,
-    grid: gtk::FlowBox,
-    /// Projects in the order of the grid's children.
-    projects: RefCell<Vec<Project>>,
-    /// Called when a project card is activated.
-    on_open: Box<dyn Fn(Project)>,
+#[derive(Debug, Clone)]
+pub enum Message {
+    New,
+    Edit(Project),
+    Open(Project),
+    AskDelete(Project),
+    ShowDeleted,
+    NameChanged(String),
+    Save,
 }
 
-impl ProjectsPage {
-    /// `window` and `toasts` belong to the main window, which the page is shown in. The page
-    /// adds itself and the deleted projects page to `navigation`.
-    pub fn new(
-        window: &adw::ApplicationWindow,
-        toasts: &adw::ToastOverlay,
-        navigation: &adw::NavigationView,
-        store: Rc<RefCell<Store>>,
-        on_open: impl Fn(Project) + 'static,
-    ) -> Rc<Self> {
-        let menu = gio::Menu::new();
-        let deleted_item = gio::MenuItem::new(Some("Deleted Projects"), None);
-        deleted_item.set_action_and_target_value(
-            Some("navigation.push"),
-            Some(&deleted_projects::PAGE_TAG.to_variant()),
-        );
-        menu.append_item(&deleted_item);
-        let new_button = gtk::Button::builder()
-            .label("New Project")
-            .tooltip_text("Add a project (Ctrl+N)")
-            .css_classes(["suggested-action"])
-            .build();
-        new_button.set_cursor_from_name(Some("pointer"));
-        // A text label rather than an icon, so the button shows regardless of icon theme.
-        let menu_button = gtk::MenuButton::builder()
-            .child(&gtk::Label::new(Some("⋯")))
-            .menu_model(&menu)
-            .tooltip_text("More")
-            .css_classes(["flat"])
-            .build();
-        menu_button.set_cursor_from_name(Some("pointer"));
-        pointer::set_on_menu_items(menu_button.popover());
-        pointer::mark_destructive_menu_items(menu_button.popover(), &["Deleted Projects"]);
-        let header = adw::HeaderBar::new();
-        header.pack_start(&new_button);
-        header.pack_end(&menu_button);
+pub struct ProjectDialog {
+    /// `None` when adding a project.
+    project: Option<Project>,
+    name: String,
+}
 
-        let grid = gtk::FlowBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .activate_on_single_click(true)
-            .homogeneous(true)
-            .min_children_per_line(1)
-            .max_children_per_line(8)
-            .column_spacing(12)
-            .row_spacing(12)
-            .margin_start(18)
-            .margin_end(18)
-            .margin_top(18)
-            .margin_bottom(18)
-            .valign(gtk::Align::Start)
-            .css_classes(["project-grid"])
-            .build();
-        let grid_scroller = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vexpand(true)
-            .child(&grid)
-            .build();
-
-        let empty_new_button = gtk::Button::builder()
-            .label("New Project")
-            .halign(gtk::Align::Center)
-            .css_classes(["pill", "suggested-action"])
-            .build();
-        empty_new_button.set_cursor_from_name(Some("pointer"));
-        let empty = adw::StatusPage::builder()
-            .title("No Projects")
-            .description("Create a project to start tracking its tickets.")
-            .child(&empty_new_button)
-            .build();
-
-        let content = gtk::Stack::new();
-        content.add_named(&grid_scroller, Some("cards"));
-        content.add_named(&empty, Some("empty"));
-
-        let toolbar = adw::ToolbarView::new();
-        toolbar.add_top_bar(&header);
-        toolbar.set_content(Some(&content));
-        let page = adw::NavigationPage::builder()
-            .title("Projects")
-            .tag(PAGE_TAG)
-            .child(&toolbar)
-            .build();
-
-        let deleted = DeletedProjectsPage::new(toasts, Rc::clone(&store));
-        navigation.add(&page);
-        navigation.add(deleted.page());
-
-        let this = Rc::new(Self {
-            store,
-            window: window.clone(),
-            toasts: toasts.clone(),
-            page,
-            new_button,
-            empty_new_button,
-            _deleted: deleted,
-            content,
-            grid,
-            projects: RefCell::default(),
-            on_open: Box::new(on_open),
-        });
-        this.connect_signals();
-        this.refresh();
-        this
+impl ProjectDialog {
+    fn name(&self) -> &str {
+        self.name.trim()
     }
 
-    fn connect_signals(self: &Rc<Self>) {
-        let this = Rc::clone(self);
-        self.new_button.connect_clicked(clone!(
-            #[weak]
-            this,
-            move |_| project_dialog::open(&this, None)
-        ));
-        self.empty_new_button.connect_clicked(clone!(
-            #[weak]
-            this,
-            move |_| project_dialog::open(&this, None)
-        ));
-        let shortcuts = gtk::ShortcutController::new();
-        shortcuts.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("<Control>n"),
-            Some(gtk::CallbackAction::new(clone!(
-                #[weak]
-                this,
-                #[upgrade_or]
-                glib::Propagation::Proceed,
-                move |_, _| {
-                    project_dialog::open(&this, None);
-                    glib::Propagation::Stop
-                }
-            ))),
-        ));
-        self.page.add_controller(shortcuts);
-        // Picks up projects restored on the deleted projects page.
-        self.page.connect_showing(clone!(
-            #[weak]
-            this,
-            move |_| this.refresh()
-        ));
-        self.grid.add_controller(delete_key_controller(clone!(
-            #[weak]
-            this,
-            move |index| {
-                let project = this.projects.borrow().get(index).cloned();
-                if let Some(project) = project {
-                    // Keeps the focus on the grid once the card is gone.
-                    let weak = Rc::downgrade(&this);
-                    this.confirm_delete(&project, move || {
-                        if let Some(this) = weak.upgrade() {
-                            focus_card_near(&grid_cards(&this.grid), index);
-                        }
-                    });
-                }
-            }
-        )));
-        self.grid.connect_child_activated(clone!(
-            #[weak]
-            this,
-            move |_, child| {
-                let project = usize::try_from(child.index())
-                    .ok()
-                    .and_then(|i| this.projects.borrow().get(i).cloned());
-                if let Some(project) = project {
-                    (this.on_open)(project);
-                }
-            }
-        ));
+    fn can_save(&self) -> bool {
+        let name = self.name();
+        let unchanged = self.project.as_ref().is_some_and(|p| p.name == name);
+        !name.is_empty() && !unchanged
     }
 
-    pub fn page(&self) -> &adw::NavigationPage {
-        &self.page
-    }
-
-    pub fn window(&self) -> &adw::ApplicationWindow {
-        &self.window
-    }
-
-    pub fn toast(&self, message: &str) {
-        pointer::add_toast(&self.toasts, message);
-    }
-
-    /// Reloads the cards from the database.
-    fn refresh(self: &Rc<Self>) {
-        let projects = match self.store.borrow().list_projects() {
-            Ok(projects) => projects,
-            Err(e) => {
-                self.toast(&format!("Could not load projects: {e}"));
-                return;
-            }
-        };
-        self.grid.remove_all();
-        for project in &projects {
-            let child = gtk::FlowBoxChild::builder()
-                .child(&self.build_card(project))
-                .build();
-            child.set_cursor_from_name(Some("pointer"));
-            child.update_property(&[gtk::accessible::Property::Label(&project.name)]);
-            self.grid.append(&child);
-        }
-        self.content.set_visible_child_name(if projects.is_empty() {
-            "empty"
+    pub fn view(&self) -> Element<'_, super::Message> {
+        let save = button(if self.project.is_some() {
+            "Save"
         } else {
-            "cards"
-        });
-        *self.projects.borrow_mut() = projects;
-    }
-
-    fn build_card(self: &Rc<Self>, project: &Project) -> gtk::Widget {
-        let this = Rc::clone(self);
-
-        let name = gtk::Label::builder()
-            .label(&project.name)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .max_width_chars(1)
-            .xalign(0.0)
-            .hexpand(true)
-            .valign(gtk::Align::Center)
-            .css_classes(["title-4"])
-            .build();
-
-        let menu = gio::Menu::new();
-        menu.append(Some("Edit"), Some("project.edit"));
-        menu.append(Some("Delete"), Some("project.delete"));
-        // A text label rather than an icon, so the button shows regardless of icon theme.
-        let menu_button = gtk::MenuButton::builder()
-            .child(&gtk::Label::new(Some("⋯")))
-            .menu_model(&menu)
-            .tooltip_text("Project options")
-            .valign(gtk::Align::Center)
-            .css_classes(["flat"])
-            .build();
-        menu_button.set_cursor_from_name(Some("pointer"));
-        pointer::set_on_menu_items(menu_button.popover());
-        pointer::mark_destructive_menu_items(menu_button.popover(), &["Delete"]);
-
-        let edit = gio::SimpleAction::new("edit", None);
-        edit.connect_activate(clone!(
-            #[weak]
-            this,
-            #[strong]
-            project,
-            move |_, _| project_dialog::open(&this, Some(project.clone()))
-        ));
-        let delete = gio::SimpleAction::new("delete", None);
-        delete.connect_activate(clone!(
-            #[weak]
-            this,
-            #[strong]
-            project,
-            move |_, _| this.confirm_delete(&project, || {})
-        ));
-        let actions = gio::SimpleActionGroup::new();
-        actions.add_action(&edit);
-        actions.add_action(&delete);
-
-        let card = gtk::Box::builder()
-            .spacing(8)
-            .width_request(board::CARD_WIDTH)
-            .css_classes(["card", "activatable", "project-card"])
-            .build();
-        card.append(&name);
-        card.append(&menu_button);
-        card.insert_action_group("project", Some(&actions));
-        card.upcast()
-    }
-
-    /// Asks before deleting `project`, and calls `on_deleted` once it is.
-    fn confirm_delete(self: &Rc<Self>, project: &Project, on_deleted: impl Fn() + 'static) {
-        let alert = adw::AlertDialog::new(
-            Some("Delete project?"),
-            Some(&format!(
-                "“{}” and all of its tickets will be removed.",
-                project.name
-            )),
-        );
-        alert.add_responses(&[("cancel", "Cancel"), ("delete", "Delete")]);
-        alert.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
-        alert.set_default_response(Some("cancel"));
-        alert.set_close_response("cancel");
-        alert.connect_map(|alert| pointer::set_on_buttons(alert.upcast_ref()));
-        let this = Rc::clone(self);
-        let id = project.id;
-        // Check the id rather than connecting to the "delete" detail only, so no other
-        // response can ever trigger the deletion.
-        alert.connect_response(
-            None,
-            clone!(
-                #[weak]
-                this,
-                move |_, response| {
-                    if response == "delete" && this.delete_project(id) {
-                        on_deleted();
-                    }
-                }
-            ),
-        );
-        alert.present(Some(&self.window));
-    }
-
-    /// Whether the project was deleted.
-    fn delete_project(self: &Rc<Self>, id: i64) -> bool {
-        let result = self.store.borrow_mut().delete_project(id);
-        let deleted = match result {
-            Ok(()) => {
-                self.toast("Project deleted");
-                true
-            }
-            Err(e) => {
-                self.toast(&format!("Could not delete project: {e}"));
-                false
-            }
+            "Create"
+        })
+        .padding([6, 14])
+        .style(style::suggested)
+        .on_press_maybe(self.can_save().then_some(Message::Save.into()));
+        let cancel = button("Cancel")
+            .padding([6, 14])
+            .style(style::regular)
+            .on_press(super::Message::CloseDialog);
+        let title = if self.project.is_some() {
+            "Edit Project"
+        } else {
+            "New Project"
         };
-        self.refresh();
-        deleted
-    }
-
-    pub fn create_project(self: &Rc<Self>, name: &str) -> Result<Project, String> {
-        let project = self
-            .store
-            .borrow_mut()
-            .create_project(name)
-            .map_err(|e| e.to_string())?;
-        self.refresh();
-        Ok(project)
-    }
-
-    pub fn update_project(self: &Rc<Self>, id: i64, name: &str) -> Result<Project, String> {
-        let result = self
-            .store
-            .borrow_mut()
-            .update_project(id, name)
-            .map_err(|e| e.to_string());
-        // Also on failure, in case the project was deleted meanwhile.
-        self.refresh();
-        result
+        let name = text_input("Name", &self.name)
+            .id(NAME_INPUT)
+            .padding(12)
+            .style(style::input)
+            .on_input(|name| Message::NameChanged(name).into())
+            .on_submit(Message::Save.into());
+        container(column![
+            header_bar(cancel, title_text(title), save),
+            container(name).padding([18, 18]),
+        ])
+        .max_width(420)
+        .style(style::dialog)
+        .into()
     }
 }
 
-/// Calls `on_delete` with the index of the grid's focused card when Delete is pressed, with
-/// the focus on the card or on a button inside it.
-fn delete_key_controller(on_delete: impl Fn(usize) + 'static) -> gtk::EventControllerKey {
-    let keys = gtk::EventControllerKey::new();
-    keys.connect_key_pressed(move |keys, key, _, state| {
-        if !is_plain(state) || !matches!(key, gdk::Key::Delete | gdk::Key::KP_Delete) {
-            return glib::Propagation::Proceed;
+impl From<Message> for super::Message {
+    fn from(message: Message) -> Self {
+        super::Message::Projects(message)
+    }
+}
+
+impl App {
+    /// Reloads the cards from the database.
+    pub(super) fn refresh_projects(&mut self) {
+        match self.store.list_projects() {
+            Ok(projects) => self.projects = projects,
+            Err(e) => self.toast(format!("Could not load projects: {e}")),
         }
-        let grid = keys.widget();
-        let index = grid
-            .as_ref()
-            .and_then(|grid| grid.root())
-            .and_then(|root| root.focus())
-            .and_then(|focus| focus.ancestor(gtk::FlowBoxChild::static_type()))
-            .filter(|child| child.parent() == grid)
-            .and_downcast::<gtk::FlowBoxChild>()
-            .and_then(|child| usize::try_from(child.index()).ok());
-        match index {
-            Some(index) => {
-                on_delete(index);
-                glib::Propagation::Stop
+        self.selected_project = self
+            .selected_project
+            .filter(|_| !self.projects.is_empty())
+            .map(|i| i.min(self.projects.len() - 1));
+    }
+
+    pub(super) fn update_projects(&mut self, message: Message) -> Task<super::Message> {
+        match message {
+            Message::New => return self.open_project_dialog(None),
+            Message::Edit(project) => return self.open_project_dialog(Some(project)),
+            Message::Open(project) => self.open_board(project),
+            Message::AskDelete(project) => self.ask_delete_project(&project),
+            Message::ShowDeleted => self.show_deleted_projects(),
+            Message::NameChanged(name) => {
+                if let Some(Dialog::Project(dialog)) = &mut self.dialog {
+                    dialog.name = name;
+                }
             }
-            None => glib::Propagation::Proceed,
+            Message::Save => self.save_project(),
         }
-    });
-    keys
-}
+        Task::none()
+    }
 
-/// The grid's cards, in order.
-fn grid_cards(grid: &gtk::FlowBox) -> Vec<gtk::FlowBoxChild> {
-    let mut cards = Vec::new();
-    let mut child = grid.first_child();
-    while let Some(current) = child {
-        child = current.next_sibling();
-        if let Ok(card) = current.downcast::<gtk::FlowBoxChild>() {
-            cards.push(card);
+    fn open_project_dialog(&mut self, project: Option<Project>) -> Task<super::Message> {
+        let name = project.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        self.dialog = Some(Dialog::Project(ProjectDialog { project, name }));
+        Task::batch([
+            operation::focus(NAME_INPUT),
+            operation::move_cursor_to_end(NAME_INPUT),
+        ])
+    }
+
+    fn save_project(&mut self) {
+        let Some(Dialog::Project(dialog)) = &self.dialog else {
+            return;
+        };
+        if !dialog.can_save() {
+            return;
+        }
+        let name = dialog.name().to_owned();
+        let result = match &dialog.project {
+            Some(project) => self.store.update_project(project.id, &name),
+            None => self.store.create_project(&name),
+        };
+        // Also on failure, in case the project was deleted meanwhile.
+        self.refresh_projects();
+        match result {
+            Ok(_) => self.dialog = None,
+            Err(e) => self.toast(format!("Could not save: {e}")),
         }
     }
-    cards
-}
 
-/// Focuses the first visible card from `index` on, or else the last visible one before it,
-/// such as after the card at `index` was removed. Waits a turn, so a dialog closing meanwhile
-/// doesn't hand the focus back elsewhere.
-fn focus_card_near(cards: &[gtk::FlowBoxChild], index: usize) {
-    let after = cards.iter().skip(index).find(|c| c.is_visible());
-    let card = after.or_else(|| cards.iter().take(index).rev().find(|c| c.is_visible()));
-    if let Some(card) = card.cloned() {
-        glib::idle_add_local_once(move || {
-            card.grab_focus();
-        });
+    fn open_board(&mut self, project: Project) {
+        self.selected_project = self.projects.iter().position(|p| p.id == project.id);
+        let mut board = Board::new(project);
+        for error in board.refresh(&mut self.store) {
+            self.toast(error);
+        }
+        self.board = Some(board);
+        self.screen = Screen::Board;
+    }
+
+    fn ask_delete_project(&mut self, project: &Project) {
+        self.ask(
+            "Delete project?",
+            format!("“{}” and all of its tickets will be removed.", project.name),
+            "Delete",
+            AlertAction::DeleteProject(project.id),
+        );
+    }
+
+    pub(super) fn delete_project(&mut self, id: i64) {
+        match self.store.delete_project(id) {
+            Ok(()) => self.toast("Project deleted"),
+            Err(e) => self.toast(format!("Could not delete project: {e}")),
+        }
+        self.refresh_projects();
+    }
+
+    pub(super) fn projects_key_pressed(&mut self, input: &KeyInput) -> Task<super::Message> {
+        if input.is_command() && input.is_char('n') {
+            return self.open_project_dialog(None);
+        }
+        if input.captured {
+            return Task::none();
+        }
+        if input.is_plain()
+            && let Some(direction) = input.direction()
+        {
+            self.move_project_selection(direction);
+        } else if input.is_activate() {
+            if let Some(project) = self.selected_project.and_then(|i| self.projects.get(i)) {
+                self.open_board(project.clone());
+            }
+        } else if input.is_delete() {
+            if let Some(project) = self.selected_project.and_then(|i| self.projects.get(i)) {
+                self.ask_delete_project(&project.clone());
+            }
+        } else if input.is_named(key::Named::Escape) {
+            self.selected_project = None;
+        }
+        Task::none()
+    }
+
+    /// How many cards fit in a row of the grid.
+    fn grid_columns(&self) -> usize {
+        let available = self.window_size.width - 2.0 * GRID_PADDING + GRID_SPACING;
+        ((available / (CARD_WIDTH + GRID_SPACING)) as usize).clamp(1, MAX_COLUMNS)
+    }
+
+    fn move_project_selection(&mut self, direction: Direction) {
+        let count = self.projects.len();
+        if count == 0 {
+            return;
+        }
+        let Some(current) = self.selected_project else {
+            self.selected_project = Some(0);
+            return;
+        };
+        let columns = self.grid_columns();
+        let next = match direction {
+            Direction::Left => current.checked_sub(1),
+            Direction::Right => Some(current + 1).filter(|&i| i < count),
+            Direction::Up => current.checked_sub(columns),
+            Direction::Down => Some(current + columns).filter(|&i| i < count),
+        };
+        if let Some(next) = next {
+            self.selected_project = Some(next);
+        }
+    }
+
+    pub(super) fn projects_view(&self) -> Element<'_, super::Message> {
+        let new_button = iced::widget::tooltip(
+            button("New Project")
+                .padding([6, 14])
+                .style(style::suggested)
+                .on_press(Message::New.into()),
+            container(text("Add a project (Ctrl+N)").size(style::CAPTION_SIZE))
+                .padding([4, 8])
+                .style(style::toast),
+            iced::widget::tooltip::Position::Bottom,
+        );
+        let deleted_button = button("Deleted Projects")
+            .padding([6, 14])
+            .style(style::flat_destructive)
+            .on_press(Message::ShowDeleted.into());
+        let header = header_bar(new_button, title_text("Projects"), deleted_button);
+
+        let content: Element<'_, super::Message> = if self.projects.is_empty() {
+            let new_button = button("New Project")
+                .padding([10, 28])
+                .style(|theme, status| {
+                    let style = style::suggested(theme, status);
+                    iced::widget::button::Style {
+                        border: style.border.rounded(999),
+                        ..style
+                    }
+                })
+                .on_press(Message::New.into());
+            empty_page(
+                "No Projects",
+                "Create a project to start tracking its tickets.",
+                Some(new_button.into()),
+            )
+        } else {
+            let columns = self.grid_columns();
+            let mut grid = column![].spacing(GRID_SPACING);
+            for (row_index, projects) in self.projects.chunks(columns).enumerate() {
+                let mut cards = row![].spacing(GRID_SPACING);
+                for (i, project) in projects.iter().enumerate() {
+                    let index = row_index * columns + i;
+                    cards = cards
+                        .push(self.project_card(project, self.selected_project == Some(index)));
+                }
+                for _ in projects.len()..columns {
+                    cards = cards.push(space().width(Fill));
+                }
+                grid = grid.push(cards);
+            }
+            scroll::fast(scrollable(container(grid).padding(GRID_PADDING)).height(Fill)).into()
+        };
+        column![header, content].into()
+    }
+
+    fn project_card<'a>(
+        &self,
+        project: &'a Project,
+        selected: bool,
+    ) -> Element<'a, super::Message> {
+        let name = text(&project.name).size(17).width(Fill);
+        let card = button(row![name, space().width(130)].align_y(iced::Center))
+            .padding([16, 16])
+            .width(Fill)
+            .style(move |theme, status| style::card_button(theme, status, selected))
+            .on_press(Message::Open(project.clone()).into());
+        let options = row![
+            button(text("Edit").size(style::CAPTION_SIZE + 1.0))
+                .padding([4, 10])
+                .style(style::flat)
+                .on_press(Message::Edit(project.clone()).into()),
+            button(text("Delete").size(style::CAPTION_SIZE + 1.0))
+                .padding([4, 10])
+                .style(style::flat_destructive)
+                .on_press(Message::AskDelete(project.clone()).into()),
+        ]
+        .spacing(2);
+        hover(
+            card,
+            container(options)
+                .align_right(Fill)
+                .center_y(Fill)
+                .padding(iced::Padding::ZERO.right(8)),
+        )
     }
 }

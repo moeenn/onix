@@ -168,7 +168,21 @@ impl FromSql for Status {
 
 /// `$XDG_CONFIG_HOME/onix/kanban.db`, normally `~/.config/onix/kanban.db`.
 pub fn default_path() -> PathBuf {
-    gtk::glib::user_config_dir().join("onix").join("kanban.db")
+    config_dir().join("onix").join("kanban.db")
+}
+
+/// `$XDG_CONFIG_HOME`, or `~/.config` when it is unset or not an absolute path, as the XDG
+/// Base Directory spec says.
+fn config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            home.join(".config")
+        })
 }
 
 const TICKET_SELECT: &str = "SELECT id, title, details, status, created_at, updated_at,

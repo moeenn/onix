@@ -2,10 +2,10 @@
 
 ## Setup
 
-```bash
-// install system dependencies.
-$ sudo apt-get install libadwaita-1-dev librust-gtk4-dev libglib2.0-dev
+The GUI is built with [iced](https://iced.rs), so only a Rust toolchain is needed; there
+are no system libraries to install.
 
+```bash
 // build project.
 $ cargo build --release
 

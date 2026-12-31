@@ -1,27 +1,49 @@
 use std::ops::Range;
 
-use gtk::glib::markup_escape_text;
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
 
-/// Inline code. `insert_hyphens` doubles as the marker `ui::code_spans` uses to find these
-/// spans and draw their rounded backgrounds.
-const CODE_SPAN: &str = r#"<span font_family="monospace" size="90%" insert_hyphens="false">"#;
-/// Narrow no-break spaces on either side leave room for the background's padding.
-const CODE_GAP: char = '\u{202F}';
-const MUTED_SPAN: &str = r##"<span foreground="#808080">"##;
+/// Narrow no-break spaces on either side of inline code leave room for its background.
+const CODE_GAP: &str = "\u{202F}";
+
+/// How a run of inline text is drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Style {
+    pub bold: bool,
+    pub italic: bool,
+    pub strikethrough: bool,
+    /// Inline code, drawn in monospace on a rounded background.
+    pub code: bool,
+    /// Monospace without a background, for tables.
+    pub monospace: bool,
+    /// Dimmed, for table borders.
+    pub muted: bool,
+    /// Superscript and subscript, drawn smaller.
+    pub small: bool,
+}
+
+/// A run of text in one style.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Span {
+    pub text: String,
+    pub style: Style,
+    /// Where the text links to, if it's part of a link.
+    pub link: Option<String>,
+}
+
+/// A paragraph's worth of styled text. Line breaks are `\n` within the spans.
+pub type Inline = Vec<Span>;
 
 #[derive(Debug)]
 pub enum Block {
-    /// Inline markup.
-    Paragraph(String),
-    /// Level 1–6 and inline markup.
-    Heading(u8, String),
-    /// Escaped code text; `lang` comes from the fence info string.
+    Paragraph(Inline),
+    /// Level 1–6 and its text.
+    Heading(u8, Inline),
+    /// `lang` comes from the fence info string.
     Code {
         lang: Option<String>,
-        markup: String,
+        code: String,
     },
     Quote {
         kind: Option<&'static str>,
@@ -32,8 +54,8 @@ pub enum Block {
         start: Option<u64>,
         items: Vec<ListItem>,
     },
-    /// Monospace markup with columns already aligned.
-    Table(String),
+    /// Monospace text with columns already aligned.
+    Table(Inline),
     Rule,
     /// Blank lines between blocks, which markdown would otherwise collapse into a small gap.
     Space(usize),
@@ -124,8 +146,23 @@ fn blank_lines(markdown: &str, end: usize, start: usize) -> Option<usize> {
         .filter(|&lines| lines > 0)
 }
 
-fn escape(text: &str) -> String {
-    markup_escape_text(text).to_string()
+/// Appends `text` to `inline`, merging it into the last span if that has the same style.
+fn push_span(inline: &mut Inline, text: &str, style: Style, link: Option<&str>) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = inline.last_mut()
+        && last.style == style
+        && last.link.as_deref() == link
+    {
+        last.text.push_str(text);
+        return;
+    }
+    inline.push(Span {
+        text: text.to_owned(),
+        style,
+        link: link.map(str::to_owned),
+    });
 }
 
 enum Container {
@@ -146,10 +183,10 @@ enum InlineKind {
     Heading(u8),
 }
 
-/// A paragraph or heading whose markup is still being collected.
-struct Inline {
+/// A paragraph or heading whose text is still being collected.
+struct OpenInline {
     kind: InlineKind,
-    markup: String,
+    spans: Inline,
 }
 
 struct Image {
@@ -167,7 +204,7 @@ struct Table {
 
 #[derive(Default)]
 struct Cell {
-    markup: String,
+    spans: Inline,
     /// Visible width in characters, used to align columns.
     width: usize,
 }
@@ -175,7 +212,14 @@ struct Cell {
 #[derive(Default)]
 struct Builder {
     stack: Vec<Container>,
-    inline: Option<Inline>,
+    inline: Option<OpenInline>,
+    /// Nesting of the inline styles currently open.
+    bold: usize,
+    italic: usize,
+    strikethrough: usize,
+    small: usize,
+    /// The outermost link being collected, and how deeply links are nested in it.
+    link: Option<String>,
     link_depth: usize,
     /// Adjacent text events are merged so bare URLs can be linkified in one piece.
     pending_text: String,
@@ -204,18 +248,30 @@ impl Builder {
             Event::Code(code) | Event::InlineMath(code) | Event::DisplayMath(code) => {
                 self.count(&code);
                 self.count(&format!("{CODE_GAP}{CODE_GAP}"));
-                self.push(&format!(
-                    "{CODE_GAP}{CODE_SPAN}{}</span>{CODE_GAP}",
-                    escape(&code)
-                ));
+                let style = self.style();
+                self.push(CODE_GAP, style);
+                self.push(
+                    &code,
+                    Style {
+                        code: true,
+                        ..style
+                    },
+                );
+                self.push(CODE_GAP, style);
             }
             Event::Html(html) | Event::InlineHtml(html) => {
                 self.count(&html);
-                self.push(&escape(&html));
+                self.push(&html, self.style());
             }
-            Event::FootnoteReference(name) => self.push(&format!("<sup>[{}]</sup>", escape(&name))),
+            Event::FootnoteReference(name) => {
+                let style = Style {
+                    small: true,
+                    ..self.style()
+                };
+                self.push(&format!("[{name}]"), style);
+            }
             // Like GitHub comments, a single newline in the source is a line break.
-            Event::SoftBreak | Event::HardBreak => self.push("\n"),
+            Event::SoftBreak | Event::HardBreak => self.push("\n", self.style()),
             Event::Rule => self.add_block(Block::Rule),
             Event::TaskListMarker(checked) => {
                 if let Some(Container::Item(item)) = self.stack.last_mut() {
@@ -293,14 +349,13 @@ impl Builder {
                     table.cell = Some(Cell::default());
                 }
             }
-            Tag::Emphasis => self.push("<i>"),
-            Tag::Strong => self.push("<b>"),
-            Tag::Strikethrough => self.push("<s>"),
-            Tag::Superscript => self.push("<sup>"),
-            Tag::Subscript => self.push("<sub>"),
+            Tag::Emphasis => self.italic += 1,
+            Tag::Strong => self.bold += 1,
+            Tag::Strikethrough => self.strikethrough += 1,
+            Tag::Superscript | Tag::Subscript => self.small += 1,
             Tag::Link { dest_url, .. } => {
                 if self.link_depth == 0 {
-                    self.push(&format!(r#"<a href="{}">"#, escape(&dest_url)));
+                    self.link = Some(dest_url.into_string());
                 }
                 self.link_depth += 1;
             }
@@ -325,8 +380,8 @@ impl Builder {
             }
             TagEnd::CodeBlock => {
                 if let Some((lang, code)) = self.code_block.take() {
-                    let markup = escape(code.trim_end_matches('\n'));
-                    self.add_block(Block::Code { lang, markup });
+                    let code = code.trim_end_matches('\n').to_owned();
+                    self.add_block(Block::Code { lang, code });
                 }
             }
             TagEnd::List(_) => {
@@ -360,29 +415,25 @@ impl Builder {
                     self.add_block(Block::Table(render_table(&table)));
                 }
             }
-            TagEnd::Emphasis => self.push("</i>"),
-            TagEnd::Strong => self.push("</b>"),
-            TagEnd::Strikethrough => self.push("</s>"),
-            TagEnd::Superscript => self.push("</sup>"),
-            TagEnd::Subscript => self.push("</sub>"),
+            TagEnd::Emphasis => self.italic = self.italic.saturating_sub(1),
+            TagEnd::Strong => self.bold = self.bold.saturating_sub(1),
+            TagEnd::Strikethrough => self.strikethrough = self.strikethrough.saturating_sub(1),
+            TagEnd::Superscript | TagEnd::Subscript => self.small = self.small.saturating_sub(1),
             TagEnd::Link => {
                 self.link_depth = self.link_depth.saturating_sub(1);
                 if self.link_depth == 0 {
-                    self.push("</a>");
+                    self.link = None;
                 }
             }
             TagEnd::Image => {
                 if let Some(Image { url, alt }) = self.image.take() {
                     let label = if alt.is_empty() { url.clone() } else { alt };
                     self.count(&label);
+                    let text = format!("🖼 {label}");
                     if self.link_depth == 0 {
-                        self.push(&format!(
-                            r#"<a href="{}">🖼 {}</a>"#,
-                            escape(&url),
-                            escape(&label)
-                        ));
+                        self.push_link(&text, &url);
                     } else {
-                        self.push(&format!("🖼 {}", escape(&label)));
+                        self.push(&text, self.style());
                     }
                 }
             }
@@ -390,26 +441,43 @@ impl Builder {
         }
     }
 
+    /// The style of text at the current nesting of emphasis, strong text and so on.
+    fn style(&self) -> Style {
+        Style {
+            bold: self.bold > 0,
+            italic: self.italic > 0,
+            strikethrough: self.strikethrough > 0,
+            small: self.small > 0,
+            ..Style::default()
+        }
+    }
+
     fn open_inline(&mut self, kind: InlineKind) {
         self.finish_inline();
-        self.inline = Some(Inline {
+        self.inline = Some(OpenInline {
             kind,
-            markup: String::new(),
+            spans: Vec::new(),
         });
     }
 
     /// Turns the paragraph or heading being collected into a block.
     fn finish_inline(&mut self) {
-        let Some(Inline { kind, markup }) = self.inline.take() else {
+        let Some(OpenInline { kind, mut spans }) = self.inline.take() else {
             return;
         };
-        let markup = markup.trim_end_matches('\n').to_owned();
-        if markup.trim().is_empty() {
+        while let Some(last) = spans.last_mut() {
+            last.text.truncate(last.text.trim_end_matches('\n').len());
+            if !last.text.is_empty() {
+                break;
+            }
+            spans.pop();
+        }
+        if spans.iter().all(|span| span.text.trim().is_empty()) {
             return;
         }
         self.add_block(match kind {
-            InlineKind::Paragraph => Block::Paragraph(markup),
-            InlineKind::Heading(level) => Block::Heading(level, markup),
+            InlineKind::Paragraph => Block::Paragraph(spans),
+            InlineKind::Heading(level) => Block::Heading(level, spans),
         });
     }
 
@@ -423,20 +491,30 @@ impl Builder {
         }
     }
 
-    /// Appends inline markup to the table cell or paragraph being built. Tight list items
-    /// have text without a paragraph around it, so one is opened on demand.
-    fn push(&mut self, markup: &str) {
+    /// The spans of the table cell or paragraph being built. Tight list items have text
+    /// without a paragraph around it, so one is opened on demand.
+    fn spans(&mut self) -> &mut Inline {
         if let Some(cell) = self.table.as_mut().and_then(|t| t.cell.as_mut()) {
-            cell.markup.push_str(markup);
-            return;
+            return &mut cell.spans;
         }
-        self.inline
-            .get_or_insert_with(|| Inline {
+        &mut self
+            .inline
+            .get_or_insert_with(|| OpenInline {
                 kind: InlineKind::Paragraph,
-                markup: String::new(),
+                spans: Vec::new(),
             })
-            .markup
-            .push_str(markup);
+            .spans
+    }
+
+    /// Appends text in `style`, linking it if it's inside a link.
+    fn push(&mut self, text: &str, style: Style) {
+        let link = self.link.clone();
+        push_span(self.spans(), text, style, link.as_deref());
+    }
+
+    fn push_link(&mut self, text: &str, url: &str) {
+        let style = self.style();
+        push_span(self.spans(), text, style, Some(url));
     }
 
     fn count(&mut self, text: &str) {
@@ -452,7 +530,7 @@ impl Builder {
         let text = std::mem::take(&mut self.pending_text);
         self.count(&text);
         if self.link_depth > 0 {
-            self.push(&escape(&text));
+            self.push(&text, self.style());
         } else {
             self.push_linkified(&text);
         }
@@ -460,6 +538,7 @@ impl Builder {
 
     /// GFM autolinks bare `http(s)://` URLs.
     fn push_linkified(&mut self, text: &str) {
+        let style = self.style();
         let mut rest = text;
         while let Some(start) = ["https://", "http://"]
             .iter()
@@ -469,16 +548,15 @@ impl Builder {
             let (before, tail) = rest.split_at(start);
             let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
             let url = tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '\'', '"']);
-            self.push(&escape(before));
-            let url_markup = escape(url);
-            self.push(&format!(r#"<a href="{url_markup}">{url_markup}</a>"#));
+            self.push(before, style);
+            self.push_link(url, url);
             rest = &tail[url.len()..];
         }
-        self.push(&escape(rest));
+        self.push(rest, style);
     }
 }
 
-fn render_table(table: &Table) -> String {
+fn render_table(table: &Table) -> Inline {
     let column_count = table.rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut widths = vec![0; column_count];
     for row in &table.rows {
@@ -487,45 +565,61 @@ fn render_table(table: &Table) -> String {
         }
     }
 
-    let divider = format!("{MUTED_SPAN} │ </span>");
-    let mut lines = Vec::new();
+    let plain = Style {
+        monospace: true,
+        ..Style::default()
+    };
+    let muted = Style {
+        muted: true,
+        ..plain
+    };
+    let mut spans = Inline::new();
     for (row_index, row) in table.rows.iter().enumerate() {
+        if row_index > 0 {
+            push_span(&mut spans, "\n", plain, None);
+        }
         let is_header = row_index < table.header_rows;
-        let mut line = String::new();
         for (i, width) in widths.iter().enumerate() {
             if i > 0 {
-                line.push_str(&divider);
+                push_span(&mut spans, " │ ", muted, None);
             }
-            let (markup, cell_width) = row.get(i).map_or(("", 0), |c| (c.markup.as_str(), c.width));
+            let (cell, cell_width) = row
+                .get(i)
+                .map_or((&[][..], 0), |c| (c.spans.as_slice(), c.width));
             let pad = width - cell_width;
             let (left, right) = match table.alignments.get(i) {
                 Some(Alignment::Right) => (pad, 0),
                 Some(Alignment::Center) => (pad / 2, pad - pad / 2),
                 _ => (0, pad),
             };
-            line.push_str(&" ".repeat(left));
-            if is_header {
-                line.push_str(&format!("<b>{markup}</b>"));
-            } else {
-                line.push_str(markup);
+            push_span(&mut spans, &" ".repeat(left), plain, None);
+            for span in cell {
+                let style = Style {
+                    monospace: true,
+                    bold: span.style.bold || is_header,
+                    ..span.style
+                };
+                push_span(&mut spans, &span.text, style, span.link.as_deref());
             }
-            line.push_str(&" ".repeat(right));
+            push_span(&mut spans, &" ".repeat(right), plain, None);
         }
-        lines.push(line);
         if row_index + 1 == table.header_rows {
             let rule: Vec<String> = widths.iter().map(|w| "─".repeat(*w)).collect();
-            lines.push(format!("{MUTED_SPAN}{}</span>", rule.join("─┼─")));
+            push_span(&mut spans, "\n", plain, None);
+            push_span(&mut spans, &rule.join("─┼─"), muted, None);
         }
     }
-    format!(
-        r#"<span font_family="monospace">{}</span>"#,
-        lines.join("\n")
-    )
+    spans
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Block, parse};
+    use super::{Block, Span, Style, parse};
+
+    /// The text of `inline` without its styling.
+    fn plain_text(inline: &[Span]) -> String {
+        inline.iter().map(|span| span.text.as_str()).collect()
+    }
 
     /// Parses `markdown`, leaving out the space for blank lines.
     fn parse_content(markdown: &str) -> Vec<Block> {
@@ -534,33 +628,12 @@ mod tests {
         blocks
     }
 
-    /// `<a href>` is a GtkLabel extension, so links are stripped before asking Pango.
-    fn assert_valid_markup(markup: &str) {
-        let mut plain = String::new();
-        let mut rest = markup;
-        while let Some(start) = rest.find("<a href=") {
-            plain.push_str(&rest[..start]);
-            rest = &rest[start + rest[start..].find('>').unwrap() + 1..];
-        }
-        plain.push_str(rest);
-        let plain = plain.replace("</a>", "");
-        if let Err(e) = gtk::pango::parse_markup(&plain, '\0') {
-            panic!("invalid markup ({e}): {markup}");
-        }
-    }
-
-    fn assert_all_valid(blocks: &[Block]) {
-        for block in blocks {
-            match block {
-                Block::Paragraph(m) | Block::Heading(_, m) | Block::Table(m) => {
-                    assert_valid_markup(m)
-                }
-                Block::Code { markup, .. } => assert_valid_markup(markup),
-                Block::Quote { blocks, .. } => assert_all_valid(blocks),
-                Block::List { items, .. } => items.iter().for_each(|i| assert_all_valid(&i.blocks)),
-                Block::Rule | Block::Space(_) => {}
-            }
-        }
+    /// The span holding `text`, which must be the whole of one span.
+    fn span<'a>(spans: &'a [Span], text: &str) -> &'a Span {
+        spans
+            .iter()
+            .find(|span| span.text == text)
+            .unwrap_or_else(|| panic!("no span {text:?} in {spans:?}"))
     }
 
     #[test]
@@ -569,11 +642,11 @@ mod tests {
         let [Block::Paragraph(p)] = blocks.as_slice() else {
             panic!("{blocks:?}")
         };
-        assert!(
-            p.contains("<b>bold</b>") && p.contains("<i>italic</i>") && p.contains("<s>gone</s>")
-        );
-        assert!(p.contains("code &lt;x&gt;"));
-        assert_all_valid(&blocks);
+        assert!(span(p, "bold").style.bold);
+        assert!(span(p, "italic").style.italic);
+        assert!(span(p, "gone").style.strikethrough);
+        assert!(span(p, "code <x>").style.code);
+        assert_eq!(span(p, "Some ").style, Style::default());
     }
 
     #[test]
@@ -605,8 +678,8 @@ mod tests {
         let [Block::Paragraph(a), Block::Space(1), Block::Paragraph(b)] = blocks.as_slice() else {
             panic!("{blocks:?}")
         };
-        assert_eq!(a, "first line\nsecond line");
-        assert_eq!(b, "next paragraph");
+        assert_eq!(plain_text(a), "first line\nsecond line");
+        assert_eq!(plain_text(b), "next paragraph");
     }
 
     #[test]
@@ -635,13 +708,13 @@ mod tests {
         else {
             panic!("{:?}", items[1].blocks)
         };
-        assert_eq!(todo, "todo");
+        assert_eq!(plain_text(todo), "todo");
         assert_eq!(nested.len(), 2);
         assert_eq!(numbered.len(), 2);
     }
 
     #[test]
-    fn renders_gfm_blocks_as_valid_markup() {
+    fn renders_gfm_blocks() {
         let md = "# Title\n\nIntro with https://example.com/a_b?x=1&y=2.\n\n\
                   > quoted <tag>\n\n```rust\nfn main() {}\n```\n\n\
                   | a | b |\n|:-|-:|\n| 1 | **22** |\n\n---\n\n![alt](img.png) [link](https://x.y)";
@@ -650,13 +723,25 @@ mod tests {
         let Block::Paragraph(intro) = &blocks[1] else {
             panic!("{blocks:?}")
         };
-        assert!(
-            intro.contains(r#"<a href="https://example.com/a_b?x=1&amp;y=2">"#),
-            "{intro}"
-        );
+        let url = "https://example.com/a_b?x=1&y=2";
+        assert_eq!(span(intro, url).link.as_deref(), Some(url));
+        assert_eq!(span(intro, ".").link, None);
         assert!(matches!(&blocks[3], Block::Code { lang: Some(l), .. } if l == "rust"));
+        let Block::Table(table) = &blocks[4] else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!(
+            plain_text(table),
+            "a │  b\n──┼───\n1 │ 22",
+            "columns are aligned"
+        );
+        assert!(span(table, "22").style.bold);
         assert!(matches!(blocks[5], Block::Rule));
-        assert_all_valid(&blocks);
+        let Block::Paragraph(links) = &blocks[6] else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!(span(links, "🖼 alt").link.as_deref(), Some("img.png"));
+        assert_eq!(span(links, "link").link.as_deref(), Some("https://x.y"));
     }
 
     #[test]

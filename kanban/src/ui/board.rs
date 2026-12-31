@@ -1,738 +1,191 @@
 //! Kanban board of one project's tickets.
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::collections::HashMap;
 
-use adw::prelude::*;
-use gtk::glib::{self, clone};
-use gtk::{gdk, gio, graphene};
-
-use super::archived_tickets::ArchivedTicketsPage;
-use super::deleted_tickets::DeletedTicketsPage;
-use super::dialog::{self, Target};
-use super::{is_plain, pointer, projects};
 use chrono::Utc;
+use iced::keyboard::key;
+use iced::widget::operation::{self, AbsoluteOffset, RelativeOffset};
+use iced::widget::{
+    button, column, container, mouse_area, pin, row, scrollable, sensor, space, stack, text,
+    text_input, tooltip,
+};
+use iced::{Element, Fill, Padding, Point, Size, Task, mouse};
 
+use super::context_menu::{Menu, context_area};
+use super::scroll;
+use super::ticket_dialog::TicketDialog;
+use super::{
+    AlertAction, App, Dialog, Direction, KeyInput, Screen, back_button, header_bar, style,
+};
 use crate::db::Store;
 use crate::model::{Project, Status, Ticket};
 
-const COLUMN_WIDTH: i32 = 400;
+const COLUMN_WIDTH: f32 = 400.0;
 /// Space between a column's edges and its cards.
-const COLUMN_PADDING: i32 = 8;
+const COLUMN_PADDING: f32 = 8.0;
 /// Width of the ticket cards, which fill their column.
-pub const CARD_WIDTH: i32 = COLUMN_WIDTH - 2 * COLUMN_PADDING;
+pub const CARD_WIDTH: f32 = COLUMN_WIDTH - 2.0 * COLUMN_PADDING;
 /// Longer titles are cut short on the cards, with an ellipsis.
 const CARD_TITLE_MAX_CHARS: usize = 90;
-const SEARCH_DEBOUNCE_MS: u32 = 250;
+const COLUMN_SPACING: f32 = 12.0;
+const BOARD_PADDING: f32 = 12.0;
+/// Space above and below each card, where the drop marker shows.
+const MARKER_SLOT: f32 = 4.0;
+/// Space above the first card's marker slot.
+const CARDS_TOP: f32 = 2.0;
+/// How far the pointer moves with the button held before a card is dragged.
+const DRAG_THRESHOLD: f32 = 4.0;
+/// Rough height of everything above a column's cards, before the column reports its own.
+const COLUMN_CHROME: f32 = 130.0;
+const SEARCH_INPUT: &str = "search";
+const BOARD_SCROLLER: &str = "board";
 
-struct Column {
-    status: Status,
-    root: gtk::Box,
-    scroller: gtk::ScrolledWindow,
-    cards_box: gtk::Box,
-    count: gtk::Label,
-    add_button: gtk::Button,
-    /// Card widgets in display order, paired with the ticket they show.
-    entries: RefCell<Vec<(gtk::Widget, Ticket)>>,
+fn column_scroller(index: usize) -> String {
+    format!("column-{index}")
 }
 
-impl Column {
-    fn new(status: Status) -> Self {
-        let title = gtk::Label::builder()
-            .label(status.label())
-            .xalign(0.0)
-            .css_classes(["heading"])
-            .build();
-        let count = gtk::Label::builder()
-            .css_classes(["dim-label", "numeric", "caption"])
-            .build();
-        // Sits at the far end of the header, opposite the title. A text "+" rather than an
-        // icon, so the button shows regardless of icon theme.
-        let add_button = gtk::Button::builder()
-            .label("+")
-            .tooltip_text(format!("Add a ticket to {}", status.label()))
-            .css_classes(["flat", "circular", "add-ticket"])
-            .halign(gtk::Align::End)
-            .valign(gtk::Align::Center)
-            .hexpand(true)
-            .build();
-        add_button.set_cursor_from_name(Some("pointer"));
-        add_button.update_property(&[gtk::accessible::Property::Label(&format!(
-            "Add a ticket to {}",
-            status.label()
-        ))]);
+#[derive(Debug, Clone)]
+pub enum Message {
+    New(Status),
+    ShowArchived,
+    ShowDeleted,
+    SearchChanged(String),
+    Pressed(i64),
+    Hovered(Target),
+    Unhovered(Target),
+    ColumnEntered(usize),
+    ColumnExited(usize),
+    CardSized(i64, f32),
+    ColumnScrolled(usize, Scroll),
+    BoardScrolled(Scroll),
+    /// The card was right-clicked at this point in the window.
+    MenuOpened(i64, Point),
+    MenuClosed,
+    Open(i64),
+    MoveTo(i64, Status),
+    AskDelete(i64),
+}
 
-        let header = gtk::Box::builder()
-            .spacing(8)
-            .css_classes(["column-header"])
-            .build();
-        header.append(&title);
-        header.append(&count);
-        header.append(&add_button);
-
-        let cards_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
-            .margin_start(COLUMN_PADDING)
-            .margin_end(COLUMN_PADDING)
-            .margin_top(6)
-            .margin_bottom(12)
-            .build();
-        let scroller = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vexpand(true)
-            .child(&cards_box)
-            .build();
-
-        let root = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .width_request(COLUMN_WIDTH)
-            .hexpand(false)
-            .css_classes(["board-column"])
-            .build();
-        root.append(&header);
-        root.append(&scroller);
-
-        Self {
-            status,
-            root,
-            scroller,
-            cards_box,
-            count,
-            add_button,
-            entries: RefCell::default(),
-        }
+impl From<Message> for super::Message {
+    fn from(message: Message) -> Self {
+        super::Message::Board(message)
     }
+}
 
-    /// The cards not hidden by the search, top to bottom.
-    fn visible_cards(&self) -> Vec<gtk::Widget> {
-        self.entries
-            .borrow()
-            .iter()
-            .map(|(card, _)| card)
-            .filter(|card| card.is_visible())
-            .cloned()
-            .collect()
-    }
+/// What the pointer is over while a ticket is dragged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Target {
+    /// The top or (`false`) bottom half of a card.
+    Card(i64, bool),
+    /// A column's header.
+    Top(usize),
+}
+
+/// Where a scrollable is scrolled to, and how much of it shows, along its scrolling axis.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Scroll {
+    offset: f32,
+    size: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pointer {
+    Idle,
+    /// The button went down on a card. `origin` is where the pointer first moved from.
+    Pressed {
+        id: i64,
+        origin: Option<Point>,
+    },
+    Dragging {
+        id: i64,
+        position: Point,
+    },
+}
+
+/// What releasing the mouse button did.
+pub enum Release {
+    None,
+    Click(i64),
+    Drop {
+        id: i64,
+        status: Status,
+        index: usize,
+    },
 }
 
 pub struct Board {
-    store: Rc<RefCell<Store>>,
-    /// The project whose tickets this board shows.
     project: Project,
-    window: adw::ApplicationWindow,
-    toasts: adw::ToastOverlay,
-    page: adw::NavigationPage,
-    /// The view this board's page is in, for pushing the archived and deleted tickets pages
-    /// on top of it.
-    navigation: adw::NavigationView,
-    /// Kept while pushed, so their handlers stay alive.
-    archived_tickets: RefCell<Option<Rc<ArchivedTicketsPage>>>,
-    deleted_tickets: RefCell<Option<Rc<DeletedTicketsPage>>>,
-    search: gtk::SearchEntry,
-    search_bar: gtk::Box,
-    /// Scrolls the columns sideways.
-    scroller: gtk::ScrolledWindow,
-    columns: Vec<Column>,
-    query: RefCell<String>,
-    /// Id of the ticket currently being dragged, if any.
-    dragging: Cell<Option<i64>>,
-    /// Card currently showing the drop marker, and the marker's CSS class.
-    indicator: RefCell<Option<(gtk::Widget, &'static str)>>,
+    /// The board's tickets, ordered by their position within each column.
+    tickets: Vec<Ticket>,
+    search_visible: bool,
+    search: String,
+    /// The card the arrow keys move from.
+    selected: Option<i64>,
+    pointer: Pointer,
+    hover: Option<Target>,
+    hover_column: Option<usize>,
+    /// Heights of the cards that have been laid out, for scrolling to them.
+    card_heights: HashMap<i64, f32>,
+    column_scroll: [Scroll; Status::ALL.len()],
+    board_scroll: Scroll,
+    /// The card whose menu is open, and where in the window it opened.
+    menu: Option<(i64, Point)>,
 }
 
 impl Board {
-    /// `window` and `toasts` belong to the main window, which the board's page is shown in.
-    pub fn new(
-        window: &adw::ApplicationWindow,
-        toasts: &adw::ToastOverlay,
-        navigation: &adw::NavigationView,
-        store: Rc<RefCell<Store>>,
-        project: Project,
-    ) -> Rc<Self> {
-        // Stands in for the header bar's own back button, which can't pop this page.
-        let projects_button = gtk::Button::builder()
-            .icon_name("go-previous-symbolic")
-            .tooltip_text("Back to Projects")
-            .build();
-        projects_button.set_cursor_from_name(Some("pointer"));
-        let header = adw::HeaderBar::builder().show_back_button(false).build();
-        header.pack_start(&projects_button);
-
-        // GtkSearchEntry emits `search-changed` only after `search-delay` ms without typing.
-        let search = gtk::SearchEntry::builder()
-            .placeholder_text("Search tickets")
-            .search_delay(SEARCH_DEBOUNCE_MS)
-            .hexpand(true)
-            .build();
-        // Hidden until "/" is pressed.
-        let search_bar = gtk::Box::builder()
-            .visible(false)
-            .margin_start(12)
-            .margin_end(12)
-            .margin_top(6)
-            .margin_bottom(6)
-            .build();
-        search_bar.append(&search);
-
-        let menu = gio::Menu::new();
-        menu.append(Some("Archived Tickets"), Some("board.archived-tickets"));
-        menu.append(Some("Deleted Tickets"), Some("board.deleted-tickets"));
-        // A text label rather than an icon, so the button shows regardless of icon theme.
-        let menu_button = gtk::MenuButton::builder()
-            .child(&gtk::Label::new(Some("⋯")))
-            .menu_model(&menu)
-            .tooltip_text("More")
-            .css_classes(["flat"])
-            .build();
-        menu_button.set_cursor_from_name(Some("pointer"));
-        pointer::set_on_menu_items(menu_button.popover());
-        pointer::mark_destructive_menu_items(menu_button.popover(), &["Deleted Tickets"]);
-        header.pack_end(&menu_button);
-
-        let columns: Vec<Column> = Status::ALL.into_iter().map(Column::new).collect();
-        let board_box = gtk::Box::builder()
-            .spacing(12)
-            .margin_start(12)
-            .margin_end(12)
-            .margin_top(6)
-            .margin_bottom(12)
-            .halign(gtk::Align::Start)
-            .build();
-        for column in &columns {
-            board_box.append(&column.root);
-        }
-        let board_scroller = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Automatic)
-            .vscrollbar_policy(gtk::PolicyType::Never)
-            .hexpand(true)
-            .vexpand(true)
-            .child(&board_box)
-            .build();
-
-        let toolbar = adw::ToolbarView::new();
-        toolbar.add_top_bar(&header);
-        toolbar.add_top_bar(&search_bar);
-        toolbar.set_content(Some(&board_scroller));
-        // Not poppable by swipe gestures, Escape or the mouse's back button; the back button
-        // still pops it programmatically.
-        let page = adw::NavigationPage::builder()
-            .title(&project.name)
-            .can_pop(false)
-            .child(&toolbar)
-            .build();
-
-        let board = Rc::new(Self {
-            store,
+    pub fn new(project: Project) -> Self {
+        Self {
             project,
-            window: window.clone(),
-            toasts: toasts.clone(),
-            page,
-            navigation: navigation.clone(),
-            archived_tickets: RefCell::default(),
-            deleted_tickets: RefCell::default(),
-            search: search.clone(),
-            search_bar,
-            scroller: board_scroller,
-            columns,
-            query: RefCell::default(),
-            dragging: Cell::new(None),
-            indicator: RefCell::new(None),
-        });
-        projects_button.connect_clicked(clone!(
-            #[weak]
-            board,
-            move |_| {
-                board.navigation.pop_to_tag(projects::PAGE_TAG);
-            }
-        ));
-        board.connect_signals();
-        board.refresh();
-        board
-    }
-
-    fn connect_signals(self: &Rc<Self>) {
-        let search = &self.search;
-        let board = Rc::clone(self);
-
-        search.connect_search_changed(clone!(
-            #[weak]
-            board,
-            move |entry| {
-                *board.query.borrow_mut() = entry.text().trim().to_lowercase();
-                board.apply_filter();
-            }
-        ));
-        search.connect_stop_search(clone!(
-            #[weak]
-            board,
-            move |_| board.hide_search()
-        ));
-
-        // Bubble phase, so a "/" typed into a text field still reaches that field first.
-        let shortcuts = gtk::ShortcutController::new();
-        shortcuts.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("slash"),
-            Some(gtk::CallbackAction::new(clone!(
-                #[weak]
-                board,
-                #[upgrade_or]
-                glib::Propagation::Proceed,
-                move |_, _| {
-                    board.focus_search();
-                    glib::Propagation::Stop
-                }
-            ))),
-        ));
-        // For Escape pressed outside the search entry, which handles it itself.
-        shortcuts.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("Escape"),
-            Some(gtk::CallbackAction::new(clone!(
-                #[weak]
-                board,
-                #[upgrade_or]
-                glib::Propagation::Proceed,
-                move |_, _| {
-                    if !board.search_bar.is_visible() {
-                        return glib::Propagation::Proceed;
-                    }
-                    board.hide_search();
-                    glib::Propagation::Stop
-                }
-            ))),
-        ));
-        // Popped directly, since the page itself can't be popped.
-        shortcuts.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("<Alt>Left"),
-            Some(gtk::CallbackAction::new(clone!(
-                #[weak]
-                board,
-                #[upgrade_or]
-                glib::Propagation::Proceed,
-                move |_, _| {
-                    board.navigation.pop_to_tag(projects::PAGE_TAG);
-                    glib::Propagation::Stop
-                }
-            ))),
-        ));
-        self.page.add_controller(shortcuts);
-
-        // Arrow keys pressed on a card move between cards in the card's own key handler;
-        // pressed elsewhere on the board, they start from the first card.
-        let keys = gtk::EventControllerKey::new();
-        keys.connect_key_pressed(clone!(
-            #[weak]
-            board,
-            #[upgrade_or]
-            glib::Propagation::Proceed,
-            move |_, key, _, state| {
-                if !is_plain(state) || direction(key).is_none() || !board.arrows_select_cards() {
-                    return glib::Propagation::Proceed;
-                }
-                let first = board.columns.iter().enumerate().find_map(|(i, column)| {
-                    column.visible_cards().first().map(|card| (i, card.clone()))
-                });
-                if let Some((column, card)) = first {
-                    board.focus_card(column, &card);
-                }
-                glib::Propagation::Stop
-            }
-        ));
-        self.page.add_controller(keys);
-
-        let archived_tickets = gio::SimpleAction::new("archived-tickets", None);
-        archived_tickets.connect_activate(clone!(
-            #[weak]
-            board,
-            move |_, _| board.show_archived_tickets()
-        ));
-        let deleted_tickets = gio::SimpleAction::new("deleted-tickets", None);
-        deleted_tickets.connect_activate(clone!(
-            #[weak]
-            board,
-            move |_, _| board.show_deleted_tickets()
-        ));
-        let actions = gio::SimpleActionGroup::new();
-        actions.add_action(&archived_tickets);
-        actions.add_action(&deleted_tickets);
-        self.page.insert_action_group("board", Some(&actions));
-
-        for (index, column) in self.columns.iter().enumerate() {
-            let status = column.status;
-            column.add_button.connect_clicked(clone!(
-                #[weak]
-                board,
-                move |_| dialog::open(&board, Target::New(status))
-            ));
-
-            let drop = gtk::DropTarget::new(i64::static_type(), gdk::DragAction::MOVE);
-            drop.connect_motion(clone!(
-                #[weak]
-                board,
-                #[upgrade_or]
-                gdk::DragAction::empty(),
-                move |_, x, y| {
-                    board.drag_motion(index, x, y);
-                    gdk::DragAction::MOVE
-                }
-            ));
-            drop.connect_leave(clone!(
-                #[weak]
-                board,
-                move |_| board.set_indicator(None)
-            ));
-            drop.connect_drop(clone!(
-                #[weak]
-                board,
-                #[upgrade_or]
-                false,
-                move |_, value, x, y| board.drop_ticket(index, value, x, y)
-            ));
-            column.root.add_controller(drop);
+            tickets: Vec::new(),
+            search_visible: false,
+            search: String::new(),
+            selected: None,
+            pointer: Pointer::Idle,
+            hover: None,
+            hover_column: None,
+            card_heights: HashMap::new(),
+            column_scroll: Default::default(),
+            board_scroll: Scroll::default(),
+            menu: None,
         }
-    }
-
-    pub fn window(&self) -> &adw::ApplicationWindow {
-        &self.window
-    }
-
-    pub fn page(&self) -> &adw::NavigationPage {
-        &self.page
     }
 
     pub fn project(&self) -> &Project {
         &self.project
     }
 
-    fn show_archived_tickets(self: &Rc<Self>) {
-        let page = ArchivedTicketsPage::new(self);
-        self.navigation.push(page.page());
-        *self.archived_tickets.borrow_mut() = Some(page);
-    }
-
-    fn show_deleted_tickets(self: &Rc<Self>) {
-        let page = DeletedTicketsPage::new(self);
-        self.navigation.push(page.page());
-        *self.deleted_tickets.borrow_mut() = Some(page);
-    }
-
-    /// Shows the search bar and focuses its entry.
-    pub fn focus_search(&self) {
-        self.search_bar.set_visible(true);
-        self.search.grab_focus();
-    }
-
-    /// Clears the search and hides the search bar, moving the focus onto the board if it was
-    /// in the search entry.
-    fn hide_search(&self) {
-        if self.search.has_focus() || self.search.focus_child().is_some() {
-            self.scroller.child_focus(gtk::DirectionType::TabForward);
+    /// Reloads the tickets from the database, first archiving tickets completed long enough
+    /// ago. Returns what went wrong, if anything.
+    pub fn refresh(&mut self, store: &mut Store) -> Vec<String> {
+        let mut errors = Vec::new();
+        if let Err(e) = store.archive_completed(Utc::now()) {
+            errors.push(format!("Could not archive completed tickets: {e}"));
         }
-        self.search.set_text("");
-        self.search_bar.set_visible(false);
-    }
-
-    pub fn toast(&self, message: &str) {
-        pointer::add_toast(&self.toasts, message);
-    }
-
-    /// Reloads every column from the database, first archiving tickets completed long enough
-    /// ago.
-    fn refresh(self: &Rc<Self>) {
-        if let Err(e) = self.store.borrow_mut().archive_completed(Utc::now()) {
-            self.toast(&format!("Could not archive completed tickets: {e}"));
+        match store.list(self.project.id) {
+            Ok(tickets) => self.tickets = tickets,
+            Err(e) => errors.push(format!("Could not load tickets: {e}")),
         }
-        let tickets = match self.store.borrow().list(self.project.id) {
-            Ok(tickets) => tickets,
-            Err(e) => {
-                self.toast(&format!("Could not load tickets: {e}"));
-                return;
-            }
-        };
-        self.set_indicator(None);
-
-        for column in &self.columns {
-            while let Some(child) = column.cards_box.first_child() {
-                column.cards_box.remove(&child);
-            }
-            let entries: Vec<(gtk::Widget, Ticket)> = tickets
-                .iter()
-                .filter(|t| t.status == column.status)
-                .map(|t| {
-                    let card = self.build_card(t);
-                    column.cards_box.append(&card);
-                    (card, t.clone())
-                })
-                .collect();
-            *column.entries.borrow_mut() = entries;
+        self.card_heights
+            .retain(|id, _| self.tickets.iter().any(|t| t.id == *id));
+        if self
+            .selected
+            .is_some_and(|id| !self.tickets.iter().any(|t| t.id == id))
+        {
+            self.selected = None;
         }
-        self.apply_filter();
+        if self
+            .menu
+            .is_some_and(|(id, _)| !self.tickets.iter().any(|t| t.id == id))
+        {
+            self.menu = None;
+        }
+        errors
     }
 
-    fn build_card(self: &Rc<Self>, ticket: &Ticket) -> gtk::Widget {
-        let board = Rc::clone(self);
-        let id = ticket.id;
-        let status = ticket.status;
-
-        // A tiny max width lets the label wrap to the column instead of widening it.
-        let title = gtk::Label::builder()
-            .label(truncate(&ticket.title, CARD_TITLE_MAX_CHARS))
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .max_width_chars(1)
-            .xalign(0.0)
-            .hexpand(true)
-            .css_classes(["ticket-title"])
-            .build();
-        let card = gtk::Box::builder()
-            .css_classes(["card", "activatable", "ticket"])
-            .focusable(true)
-            .build();
-        card.set_cursor_from_name(Some("pointer"));
-        card.update_property(&[gtk::accessible::Property::Label(&ticket.title)]);
-        card.append(&title);
-
-        let click = gtk::GestureClick::builder()
-            .button(gdk::BUTTON_PRIMARY)
-            .build();
-        click.connect_released(clone!(
-            #[weak]
-            board,
-            #[weak]
-            card,
-            move |gesture, n_press, _, _| {
-                if n_press == 1 {
-                    gesture.set_state(gtk::EventSequenceState::Claimed);
-                    // The dialog hands focus back to what had it when it opened; without this
-                    // that may be a widget in another column, which the board scrolls to.
-                    card.grab_focus();
-                    board.open_ticket(id);
-                }
-            }
-        ));
-        card.add_controller(click);
-
-        let keys = gtk::EventControllerKey::new();
-        keys.connect_key_pressed(clone!(
-            #[weak]
-            board,
-            #[weak]
-            card,
-            #[upgrade_or]
-            glib::Propagation::Proceed,
-            move |_, key, _, state| match key {
-                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space => {
-                    board.open_ticket(id);
-                    glib::Propagation::Stop
-                }
-                _ if is_plain(state.difference(gdk::ModifierType::CONTROL_MASK))
-                    && state.contains(gdk::ModifierType::CONTROL_MASK)
-                    && key.to_lower() == gdk::Key::n =>
-                {
-                    dialog::open(&board, Target::New(status));
-                    glib::Propagation::Stop
-                }
-                // Stopped even at the board's edges, so the focus stays on the cards.
-                _ if state.contains(gdk::ModifierType::CONTROL_MASK)
-                    && is_plain(state.difference(gdk::ModifierType::CONTROL_MASK))
-                    && let Some(direction) = direction(key) =>
-                {
-                    board.move_card(id, direction);
-                    glib::Propagation::Stop
-                }
-                _ if is_plain(state)
-                    && let Some(direction) = direction(key) =>
-                {
-                    board.focus_next_card(card.upcast_ref(), direction);
-                    glib::Propagation::Stop
-                }
-                _ => glib::Propagation::Proceed,
-            }
-        ));
-        card.add_controller(keys);
-
-        let drag = gtk::DragSource::builder()
-            .actions(gdk::DragAction::MOVE)
-            .build();
-        let hotspot = Rc::new(Cell::new((0, 0)));
-        drag.connect_prepare(clone!(
-            #[strong]
-            hotspot,
-            move |_, x, y| {
-                hotspot.set((x as i32, y as i32));
-                Some(gdk::ContentProvider::for_value(&id.to_value()))
-            }
-        ));
-        drag.connect_drag_begin(clone!(
-            #[weak]
-            board,
-            #[weak]
-            card,
-            #[strong]
-            hotspot,
-            move |source, _| {
-                // Snapshot before dimming the card, so the drag icon stays opaque.
-                let icon = gtk::WidgetPaintable::new(Some(&card)).current_image();
-                let (x, y) = hotspot.get();
-                source.set_icon(Some(&icon), x, y);
-                card.add_css_class("dragging");
-                board.dragging.set(Some(id));
-            }
-        ));
-        drag.connect_drag_end(clone!(
-            #[weak]
-            board,
-            #[weak]
-            card,
-            move |_, _, _| {
-                card.remove_css_class("dragging");
-                board.dragging.set(None);
-                board.set_indicator(None);
-            }
-        ));
-        card.add_controller(drag);
-
-        card.upcast()
-    }
-
-    /// Whether arrow keys should focus the first card: when the focus is neither in a text
-    /// field, which uses them to move its cursor, nor in a drop-down menu.
-    fn arrows_select_cards(&self) -> bool {
-        let Some(focus) = gtk::prelude::RootExt::focus(&self.window) else {
-            return true;
-        };
-        !focus.is::<gtk::Editable>() && focus.ancestor(gtk::Popover::static_type()).is_none()
-    }
-
-    /// Focuses the card next to `card` in `direction`: above or below it in its column, or at
-    /// the same height in the nearest column to the side with any cards shown.
-    fn focus_next_card(&self, card: &gtk::Widget, direction: gtk::DirectionType) {
-        let Some((column, row)) = self.columns.iter().enumerate().find_map(|(i, column)| {
-            let row = column.visible_cards().iter().position(|c| c == card)?;
-            Some((i, row))
-        }) else {
-            return;
-        };
-        let cards = self.columns[column].visible_cards();
-        // The card at `row`, or the last one if the column is shorter.
-        let at_row = |(i, column): (usize, &Column)| {
-            let cards = column.visible_cards();
-            cards
-                .get(row)
-                .or(cards.last())
-                .map(|card| (i, card.clone()))
-        };
-        let columns = self.columns.iter().enumerate();
-        let next = match direction {
-            gtk::DirectionType::Up => row
-                .checked_sub(1)
-                .and_then(|r| cards.get(r))
-                .map(|card| (column, card.clone())),
-            gtk::DirectionType::Down => cards.get(row + 1).map(|card| (column, card.clone())),
-            gtk::DirectionType::Left => columns.take(column).rev().find_map(at_row),
-            gtk::DirectionType::Right => columns.skip(column + 1).find_map(at_row),
-            _ => None,
-        };
-        if let Some((column, next)) = next {
-            self.focus_card(column, &next);
-        }
-    }
-
-    /// Moves the ticket `id` one place in `direction`: past the card shown above or below it,
-    /// or into the next column to the side at the same height. Its card keeps the focus.
-    fn move_card(self: &Rc<Self>, id: i64, direction: gtk::DirectionType) {
-        let Some((column, position)) = self.columns.iter().enumerate().find_map(|(i, column)| {
-            let position = column
-                .entries
-                .borrow()
-                .iter()
-                .position(|(_, t)| t.id == id)?;
-            Some((i, position))
-        }) else {
-            return;
-        };
-        // Positions among all of a column's tickets, as the search may hide some of them.
-        let visible: Vec<usize> = {
-            let entries = self.columns[column].entries.borrow();
-            (0..entries.len())
-                .filter(|&i| entries[i].0.is_visible())
-                .collect()
-        };
-        let row = visible.iter().position(|&i| i == position).unwrap_or(0);
-        // Indexes count the column's tickets without the moved one, as `move_ticket` does.
-        let target = match direction {
-            gtk::DirectionType::Up => row.checked_sub(1).map(|r| (column, visible[r])),
-            gtk::DirectionType::Down => visible.get(row + 1).map(|&i| (column, i)),
-            gtk::DirectionType::Left => column.checked_sub(1).map(|c| (c, self.side_index(c, row))),
-            gtk::DirectionType::Right => (column + 1 < self.columns.len())
-                .then(|| (column + 1, self.side_index(column + 1, row))),
-            _ => None,
-        };
-        let Some((column, index)) = target else {
-            return;
-        };
-        let status = self.columns[column].status;
-        let result = self.store.borrow_mut().move_ticket(id, status, index);
-        if let Err(e) = result {
-            self.toast(&format!("Could not move ticket: {e}"));
-            return;
-        }
-        self.refresh();
-        let card = self.columns[column]
-            .entries
-            .borrow()
-            .iter()
-            .find(|(_, t)| t.id == id)
-            .map(|(card, _)| card.clone());
-        if let Some(card) = card {
-            self.focus_card(column, &card);
-        }
-    }
-
-    /// Where a ticket moved sideways into the column at `column` goes, to sit at `row` among
-    /// its shown cards: before the card now there, or after the last one shown.
-    fn side_index(&self, column: usize, row: usize) -> usize {
-        let entries = self.columns[column].entries.borrow();
-        let mut visible = (0..entries.len()).filter(|&i| entries[i].0.is_visible());
-        match visible.clone().nth(row) {
-            Some(i) => i,
-            None => visible.next_back().map_or(entries.len(), |i| i + 1),
-        }
-    }
-
-    /// Focuses `card`, in the column at `column`. For the first or last column, also scrolls
-    /// the board to its start or end, so the column's margin and the board's edge show too.
-    fn focus_card(&self, column: usize, card: &gtk::Widget) {
-        card.grab_focus();
-        let edge = if column == 0 {
-            Some(false)
-        } else if column + 1 == self.columns.len() {
-            Some(true)
-        } else {
-            None
-        };
-        if let Some(end) = edge {
-            // After the scrolled window's own scrolling to the focused card.
-            let adjustment = self.scroller.hadjustment();
-            glib::idle_add_local_once(move || {
-                adjustment.set_value(if end {
-                    adjustment.upper() - adjustment.page_size()
-                } else {
-                    adjustment.lower()
-                });
-            });
-        }
-    }
-
-    fn open_ticket(self: &Rc<Self>, id: i64) {
-        let ticket = self.store.borrow().get(id);
-        match ticket {
-            Ok(ticket) => dialog::open(self, Target::Existing(ticket)),
-            Err(e) => {
-                self.toast(&e.to_string());
-                self.refresh();
-            }
-        }
+    /// The search, lowercased, or `None` when there is none.
+    fn query(&self) -> Option<String> {
+        let query = self.search.trim().to_lowercase();
+        (!query.is_empty()).then_some(query)
     }
 
     /// Case-insensitive substring match, like `title ILIKE '%q%' OR details ILIKE '%q%'`.
@@ -741,205 +194,788 @@ impl Board {
         ticket.title.to_lowercase().contains(query) || ticket.details.to_lowercase().contains(query)
     }
 
-    fn apply_filter(&self) {
-        let query = self.query.borrow();
-        for column in &self.columns {
-            let entries = column.entries.borrow();
-            let mut shown = 0;
-            for (card, ticket) in entries.iter() {
-                let visible = query.is_empty() || Self::matches(ticket, &query);
-                card.set_visible(visible);
-                shown += usize::from(visible);
-            }
-            let count = if query.is_empty() {
-                entries.len().to_string()
-            } else {
-                format!("{shown}/{}", entries.len())
-            };
-            column.count.set_label(&count);
-        }
+    /// The tickets of the column at `column`, top to bottom.
+    fn column(&self, column: usize) -> Vec<&Ticket> {
+        let status = Status::ALL[column];
+        self.tickets.iter().filter(|t| t.status == status).collect()
     }
 
-    /// Where a drop at (`x`, `y`) in the column lands: the insertion index among the column's
-    /// tickets (excluding the dragged one), and the visible card to mark with `true` = above.
-    fn drop_position(
-        &self,
-        column: &Column,
-        x: f64,
-        y: f64,
-    ) -> (usize, Option<(gtk::Widget, bool)>) {
-        let dragged = self.dragging.get();
-        let entries = column.entries.borrow();
-        let Some(point) = column
-            .root
-            .compute_point(&column.cards_box, &graphene::Point::new(x as f32, y as f32))
-        else {
-            return (entries.len(), None);
-        };
+    /// Which of the tickets of the column at `column` the search shows, by their index
+    /// among all of them.
+    fn shown(&self, column: usize) -> Vec<usize> {
+        let query = self.query();
+        self.column(column)
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| query.as_deref().is_none_or(|q| Self::matches(t, q)))
+            .map(|(i, _)| i)
+            .collect()
+    }
 
-        let mut index = 0;
-        let mut last_visible = None;
-        for (card, ticket) in entries.iter() {
-            if Some(ticket.id) == dragged {
-                continue;
+    /// The column of the ticket `id`, and its index among all of the column's tickets.
+    fn locate(&self, id: i64) -> Option<(usize, usize)> {
+        (0..Status::ALL.len()).find_map(|column| {
+            let index = self.column(column).iter().position(|t| t.id == id)?;
+            Some((column, index))
+        })
+    }
+
+    pub fn is_pressed(&self) -> bool {
+        self.pointer != Pointer::Idle
+    }
+
+    pub fn cursor_moved(&mut self, position: Point) {
+        match self.pointer {
+            Pointer::Idle => {}
+            Pointer::Pressed { id, origin: None } => {
+                self.pointer = Pointer::Pressed {
+                    id,
+                    origin: Some(position),
+                };
             }
-            if card.is_visible() {
-                if let Some(bounds) = card.compute_bounds(&column.cards_box)
-                    && point.y() < bounds.y() + bounds.height() / 2.0
-                {
-                    return (index, Some((card.clone(), true)));
+            Pointer::Pressed {
+                id,
+                origin: Some(origin),
+            } => {
+                if origin.distance(position) > DRAG_THRESHOLD {
+                    self.pointer = Pointer::Dragging { id, position };
+                    // The pointer is already over the card, so entering it isn't reported.
+                    self.hover = Some(Target::Card(id, true));
+                    self.hover_column = self.locate(id).map(|(column, _)| column);
                 }
-                last_visible = Some(card.clone());
             }
-            index += 1;
+            Pointer::Dragging { id, .. } => self.pointer = Pointer::Dragging { id, position },
         }
-        (index, last_visible.map(|card| (card, false)))
     }
 
-    fn drag_motion(&self, column_index: usize, x: f64, y: f64) {
-        let (_, target) = self.drop_position(&self.columns[column_index], x, y);
-        self.set_indicator(
-            target.map(|(card, above)| (card, if above { "drop-above" } else { "drop-below" })),
-        );
+    pub fn release(&mut self) -> Release {
+        let pointer = std::mem::replace(&mut self.pointer, Pointer::Idle);
+        let (hover, hover_column) = (self.hover.take(), self.hover_column.take());
+        match pointer {
+            Pointer::Idle => Release::None,
+            Pointer::Pressed { id, .. } => Release::Click(id),
+            Pointer::Dragging { id, .. } => match hover_column {
+                Some(column) => Release::Drop {
+                    id,
+                    status: Status::ALL[column],
+                    index: self.drop_index(column, id, hover),
+                },
+                None => Release::None,
+            },
+        }
     }
 
-    fn set_indicator(&self, indicator: Option<(gtk::Widget, &'static str)>) {
-        let mut current = self.indicator.borrow_mut();
-        if let Some((card, class)) = current.take() {
-            card.remove_css_class(class);
+    fn dragged(&self) -> Option<i64> {
+        match self.pointer {
+            Pointer::Dragging { id, .. } => Some(id),
+            _ => None,
         }
-        if let Some((card, class)) = &indicator {
-            card.add_css_class(class);
-        }
-        *current = indicator;
     }
 
-    fn drop_ticket(
-        self: &Rc<Self>,
-        column_index: usize,
-        value: &glib::Value,
-        x: f64,
-        y: f64,
-    ) -> bool {
-        let Ok(id) = value.get::<i64>() else {
-            return false;
+    /// Where a ticket dropped on the column at `column` goes: the index among the column's
+    /// tickets other than the dragged one.
+    fn drop_index(&self, column: usize, dragged: i64, hover: Option<Target>) -> usize {
+        let others: Vec<i64> = self
+            .column(column)
+            .iter()
+            .map(|t| t.id)
+            .filter(|&id| id != dragged)
+            .collect();
+        match hover {
+            // Over the dragged card itself, which stays where it is.
+            Some(Target::Card(id, _)) if id == dragged => self
+                .locate(dragged)
+                .filter(|&(c, _)| c == column)
+                .map_or(others.len(), |(_, index)| index),
+            Some(Target::Card(id, above)) => others
+                .iter()
+                .position(|&other| other == id)
+                .map_or(others.len(), |i| i + usize::from(!above)),
+            Some(Target::Top(c)) if c == column => 0,
+            _ => others.len(),
+        }
+    }
+
+    /// The card showing the drop marker in the column at `column`, and whether it's above it.
+    fn marker(&self, column: usize) -> Option<(i64, bool)> {
+        let dragged = self.dragged()?;
+        if self.hover_column != Some(column) {
+            return None;
+        }
+        let tickets = self.column(column);
+        let mut shown = self
+            .shown(column)
+            .into_iter()
+            .map(|i| tickets[i].id)
+            .filter(|&id| id != dragged);
+        match self.hover {
+            Some(Target::Card(id, _)) if id == dragged => None,
+            Some(Target::Card(id, above)) => Some((id, above)),
+            Some(Target::Top(_)) => shown.next().map(|id| (id, true)),
+            None => shown.next_back().map(|id| (id, false)),
+        }
+    }
+
+    fn hide_search(&mut self) {
+        self.search.clear();
+        self.search_visible = false;
+    }
+
+    /// The card next to the selected one in `direction`: above or below it in its column,
+    /// or at the same height in the nearest column to the side with any cards shown.
+    fn next_card(&self, direction: Direction) -> Option<(usize, i64)> {
+        let id = self.selected?;
+        let (column, index) = self.locate(id)?;
+        let shown = self.shown(column);
+        let row = shown.iter().position(|&i| i == index)?;
+        let ticket_at = |column: usize, index: usize| self.column(column)[index].id;
+        // The card at `row`, or the last one if the column is shorter.
+        let at_row = |column: usize| {
+            let shown = self.shown(column);
+            shown
+                .get(row)
+                .or(shown.last())
+                .map(|&i| (column, ticket_at(column, i)))
         };
-        let column = &self.columns[column_index];
-        let (index, _) = self.drop_position(column, x, y);
-        self.set_indicator(None);
-
-        let result = self
-            .store
-            .borrow_mut()
-            .move_ticket(id, column.status, index);
-        if let Err(e) = result {
-            self.toast(&format!("Could not move ticket: {e}"));
-            return false;
+        match direction {
+            Direction::Up => row
+                .checked_sub(1)
+                .map(|r| (column, ticket_at(column, shown[r]))),
+            Direction::Down => shown.get(row + 1).map(|&i| (column, ticket_at(column, i))),
+            Direction::Left => (0..column).rev().find_map(at_row),
+            Direction::Right => (column + 1..Status::ALL.len()).find_map(at_row),
         }
-        // Rebuild after the drop completes; the dragged card is still in use until then.
-        let board = Rc::clone(self);
-        glib::idle_add_local_once(move || board.refresh());
-        true
     }
 
-    pub fn create_ticket(
-        self: &Rc<Self>,
+    /// The first card shown, in the leftmost column with any.
+    fn first_card(&self) -> Option<(usize, i64)> {
+        (0..Status::ALL.len()).find_map(|column| {
+            let index = *self.shown(column).first()?;
+            Some((column, self.column(column)[index].id))
+        })
+    }
+
+    /// Where moving the ticket `id` one place in `direction` takes it: past the card shown
+    /// above or below it, or into the next column to the side at the same height.
+    fn move_target(&self, id: i64, direction: Direction) -> Option<(Status, usize)> {
+        let (column, index) = self.locate(id)?;
+        // Indexes among all of a column's tickets, as the search may hide some of them.
+        let shown = self.shown(column);
+        let row = shown.iter().position(|&i| i == index).unwrap_or(0);
+        // Indexes count the column's tickets without the moved one, as `move_ticket` does.
+        let (column, index) = match direction {
+            Direction::Up => row.checked_sub(1).map(|r| (column, shown[r])),
+            Direction::Down => shown.get(row + 1).map(|&i| (column, i)),
+            Direction::Left => column.checked_sub(1).map(|c| (c, self.side_index(c, row))),
+            Direction::Right => (column + 1 < Status::ALL.len())
+                .then(|| (column + 1, self.side_index(column + 1, row))),
+        }?;
+        Some((Status::ALL[column], index))
+    }
+
+    /// Where a ticket moved sideways into the column at `column` goes, to sit at `row` among
+    /// its shown cards: before the card now there, or after the last one shown.
+    fn side_index(&self, column: usize, row: usize) -> usize {
+        let shown = self.shown(column);
+        match shown.get(row) {
+            Some(&i) => i,
+            None => shown.last().map_or(self.column(column).len(), |i| i + 1),
+        }
+    }
+
+    /// Scrolls the board and the card's column so the card `id` shows. For the first or
+    /// last column, scrolls the board to its start or end, so the board's edge shows too.
+    fn scroll_to_card(
+        &self,
+        id: i64,
+        window_height: f32,
+        window_width: f32,
+    ) -> Task<super::Message> {
+        let Some((column, index)) = self.locate(id) else {
+            return Task::none();
+        };
+        let mut tasks = Vec::new();
+
+        let last = Status::ALL.len() - 1;
+        if column == 0 || column == last {
+            let x = if column == 0 { 0.0 } else { 1.0 };
+            tasks.push(operation::snap_to(
+                BOARD_SCROLLER,
+                RelativeOffset {
+                    x: Some(x),
+                    y: None,
+                },
+            ));
+        } else {
+            let left = BOARD_PADDING + column as f32 * (COLUMN_WIDTH + COLUMN_SPACING);
+            let right = left + COLUMN_WIDTH;
+            let Scroll { offset, size } = self.board_scroll;
+            let width = size.unwrap_or(window_width);
+            let x = if left - BOARD_PADDING < offset {
+                Some(left - BOARD_PADDING)
+            } else if right + BOARD_PADDING > offset + width {
+                Some(right + BOARD_PADDING - width)
+            } else {
+                None
+            };
+            if x.is_some() {
+                tasks.push(operation::scroll_to(
+                    BOARD_SCROLLER,
+                    AbsoluteOffset { x, y: None },
+                ));
+            }
+        }
+
+        // The card's place in its column, if the cards above it have been laid out.
+        let tickets = self.column(column);
+        let mut top = CARDS_TOP + MARKER_SLOT;
+        let mut height = None;
+        for i in self.shown(column) {
+            let Some(&card_height) = self.card_heights.get(&tickets[i].id) else {
+                break;
+            };
+            if i == index {
+                height = Some(card_height);
+                break;
+            }
+            top += card_height + 2.0 * MARKER_SLOT;
+        }
+        if let Some(height) = height {
+            let Scroll { offset, size } = self.column_scroll[column];
+            let visible = size.unwrap_or(window_height - COLUMN_CHROME);
+            let margin = 2.0 * MARKER_SLOT;
+            let y = if top - margin < offset {
+                Some((top - margin).max(0.0))
+            } else if top + height + margin > offset + visible {
+                Some(top + height + margin - visible)
+            } else {
+                None
+            };
+            if y.is_some() {
+                tasks.push(operation::scroll_to(
+                    column_scroller(column),
+                    AbsoluteOffset { x: None, y },
+                ));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    pub fn view(&self) -> Element<'_, super::Message> {
+        let archived = button("Archived Tickets")
+            .padding([6, 12])
+            .style(style::flat)
+            .on_press(Message::ShowArchived.into());
+        let deleted = button("Deleted Tickets")
+            .padding([6, 12])
+            .style(style::flat_destructive)
+            .on_press(Message::ShowDeleted.into());
+        let header = header_bar(
+            back_button("Back to Projects"),
+            text(&self.project.name).font(style::BOLD),
+            row![archived, deleted].spacing(4),
+        );
+
+        let columns = row((0..Status::ALL.len()).map(|i| self.column_view(i)))
+            .spacing(COLUMN_SPACING)
+            .padding(Padding {
+                top: 6.0,
+                right: BOARD_PADDING,
+                bottom: BOARD_PADDING,
+                left: BOARD_PADDING,
+            })
+            .height(Fill);
+        // Also speeds up the columns' scrollables, which are inside it.
+        let board = scroll::fast(
+            scrollable(columns)
+                .id(BOARD_SCROLLER)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new(),
+                ))
+                .on_scroll(|viewport| {
+                    Message::BoardScrolled(Scroll {
+                        offset: viewport.absolute_offset().x,
+                        size: Some(viewport.bounds().width),
+                    })
+                    .into()
+                })
+                .width(Fill)
+                .height(Fill),
+        );
+
+        let mut page = column![header];
+        if self.search_visible {
+            page = page.push(
+                container(
+                    text_input("Search tickets", &self.search)
+                        .id(SEARCH_INPUT)
+                        .padding([8, 12])
+                        .style(style::input)
+                        .on_input(|search| Message::SearchChanged(search).into()),
+                )
+                .padding([6, 12]),
+            );
+        }
+        page.push(board).into()
+    }
+
+    fn column_view(&self, index: usize) -> Element<'_, super::Message> {
+        let status = Status::ALL[index];
+        let tickets = self.column(index);
+        let shown = self.shown(index);
+        let count = if self.query().is_some() {
+            format!("{}/{}", shown.len(), tickets.len())
+        } else {
+            tickets.len().to_string()
+        };
+        let tracking = self.is_pressed();
+
+        // A text "+" rather than an icon, so the button shows regardless of icon theme.
+        let add = tooltip(
+            button(text("+").size(22).line_height(1.0).center())
+                .width(32)
+                .height(32)
+                .padding(0)
+                .style(style::flat)
+                .on_press(Message::New(status).into()),
+            container(
+                text(format!("Add a ticket to {}", status.label())).size(style::CAPTION_SIZE),
+            )
+            .padding([4, 8])
+            .style(style::toast),
+            tooltip::Position::Bottom,
+        );
+        let header = row![
+            text(status.label()).font(style::BOLD),
+            text(count).size(style::CAPTION_SIZE).style(style::dim_text),
+            space::horizontal(),
+            add,
+        ]
+        .spacing(8)
+        .align_y(iced::Center)
+        .padding(Padding {
+            top: 8.0,
+            right: 8.0,
+            bottom: 6.0,
+            left: 14.0,
+        });
+        let mut header = mouse_area(header);
+        if tracking {
+            header = header
+                .on_enter(Message::Hovered(Target::Top(index)).into())
+                .on_exit(Message::Unhovered(Target::Top(index)).into());
+        }
+
+        let marker = self.marker(index);
+        let cards = column(shown.iter().map(|&i| {
+            let ticket = tickets[i];
+            let marked = marker
+                .filter(|&(id, _)| id == ticket.id)
+                .map(|(_, above)| above);
+            self.card_view(ticket, marked, tracking)
+        }))
+        .padding(Padding {
+            top: CARDS_TOP,
+            right: COLUMN_PADDING,
+            bottom: 12.0,
+            left: COLUMN_PADDING,
+        });
+        let cards = scrollable(cards)
+            .id(column_scroller(index))
+            .on_scroll(move |viewport| {
+                Message::ColumnScrolled(
+                    index,
+                    Scroll {
+                        offset: viewport.absolute_offset().y,
+                        size: Some(viewport.bounds().height),
+                    },
+                )
+                .into()
+            })
+            .height(Fill);
+
+        let drop_target = self.dragged().is_some() && self.hover_column == Some(index);
+        let column = container(column![header, cards])
+            .width(COLUMN_WIDTH)
+            .height(Fill)
+            .style(move |theme| style::board_column(theme, drop_target));
+        let mut column = mouse_area(column);
+        if tracking {
+            column = column
+                .on_enter(Message::ColumnEntered(index).into())
+                .on_exit(Message::ColumnExited(index).into());
+        }
+        column.into()
+    }
+
+    /// A ticket's card. `marked` puts the drop marker above (`true`) or below it.
+    fn card_view(
+        &self,
+        ticket: &Ticket,
+        marked: Option<bool>,
+        tracking: bool,
+    ) -> Element<'_, super::Message> {
+        let id = ticket.id;
+        let dragged = self.dragged() == Some(id);
+        let selected = self.selected == Some(id);
+        let menu_open = self.menu.is_some_and(|(menu, _)| menu == id);
+        let slot = |shown: bool| {
+            let slot = container(space().width(Fill).height(MARKER_SLOT - 1.0));
+            if shown {
+                slot.style(style::drop_marker)
+            } else {
+                slot
+            }
+        };
+        let card = container(
+            text(truncate(&ticket.title, CARD_TITLE_MAX_CHARS))
+                .size(16)
+                .width(Fill),
+        )
+        .padding([17, 16])
+        .width(Fill)
+        .style(move |theme| {
+            if dragged {
+                style::dragged_card(theme)
+            } else {
+                style::card(theme, menu_open, selected)
+            }
+        });
+        let card = sensor(card)
+            .key(id)
+            .anticipate(100_000)
+            .on_show(move |size| Message::CardSized(id, size.height).into())
+            .on_resize(move |size| Message::CardSized(id, size.height).into());
+        let visual = column![
+            slot(marked == Some(true)),
+            space().height(1),
+            card,
+            space().height(1),
+            slot(marked == Some(false)),
+        ];
+
+        let interaction = if self.dragged().is_some() {
+            mouse::Interaction::Grabbing
+        } else {
+            mouse::Interaction::Pointer
+        };
+        let half = |above: bool| {
+            let target = Target::Card(id, above);
+            let mut half = mouse_area(space().width(Fill).height(Fill))
+                .interaction(interaction)
+                .on_press(Message::Pressed(id).into());
+            if tracking {
+                half = half
+                    .on_enter(Message::Hovered(target).into())
+                    .on_exit(Message::Unhovered(target).into());
+            }
+            half
+        };
+        context_area(
+            stack![visual, column![half(true), half(false)]],
+            move |position| Message::MenuOpened(id, position).into(),
+        )
+        .into()
+    }
+
+    /// The open card menu, fitted into a window of size `window`.
+    pub fn menu_view(&self, window: Size) -> Option<Element<'_, super::Message>> {
+        let (id, position) = self.menu?;
+        let ticket = self.tickets.iter().find(|t| t.id == id)?;
+        let mut menu = Menu::new()
+            .item("Open", Message::Open(id).into())
+            .separator();
+        for status in Status::ALL.into_iter().filter(|&s| s != ticket.status) {
+            menu = menu.item(
+                format!("Move to {}", status.label()),
+                Message::MoveTo(id, status).into(),
+            );
+        }
+        Some(
+            menu.separator()
+                .destructive("Delete…", Message::AskDelete(id).into())
+                .view(position, window, Message::MenuClosed.into()),
+        )
+    }
+
+    /// The card being dragged, under the pointer.
+    pub fn dragged_view(&self) -> Option<Element<'_, super::Message>> {
+        let Pointer::Dragging { id, position } = self.pointer else {
+            return None;
+        };
+        let ticket = self.tickets.iter().find(|t| t.id == id)?;
+        let card = container(text(truncate(&ticket.title, CARD_TITLE_MAX_CHARS)).size(16))
+            .padding([17, 16])
+            .width(CARD_WIDTH)
+            .style(style::floating_card);
+        Some(
+            pin(card)
+                .position(Point::new(position.x - CARD_WIDTH / 2.0, position.y - 24.0))
+                .into(),
+        )
+    }
+}
+
+impl App {
+    fn board_mut(&mut self) -> Option<&mut Board> {
+        self.board.as_mut()
+    }
+
+    /// Reloads the open board's tickets.
+    pub(super) fn refresh_board(&mut self) {
+        let Some(board) = &mut self.board else {
+            return;
+        };
+        for error in board.refresh(&mut self.store) {
+            self.toast(error);
+        }
+    }
+
+    pub(super) fn board_view(&self) -> Element<'_, super::Message> {
+        match &self.board {
+            Some(board) => board.view(),
+            None => space().into(),
+        }
+    }
+
+    pub(super) fn update_board(&mut self, message: Message) -> Task<super::Message> {
+        let Some(board) = self.board_mut() else {
+            return Task::none();
+        };
+        match message {
+            Message::New(status) => return self.new_ticket(status),
+            Message::ShowArchived => self.show_archived_tickets(),
+            Message::ShowDeleted => self.show_deleted_tickets(),
+            Message::SearchChanged(search) => board.search = search,
+            Message::Pressed(id) => {
+                board.pointer = Pointer::Pressed { id, origin: None };
+                board.selected = Some(id);
+            }
+            Message::Hovered(target) => board.hover = Some(target),
+            Message::Unhovered(target) => {
+                if board.hover == Some(target) {
+                    board.hover = None;
+                }
+            }
+            Message::ColumnEntered(column) => board.hover_column = Some(column),
+            Message::ColumnExited(column) => {
+                if board.hover_column == Some(column) {
+                    board.hover_column = None;
+                }
+            }
+            Message::CardSized(id, height) => {
+                board.card_heights.insert(id, height);
+            }
+            Message::ColumnScrolled(column, scroll) => board.column_scroll[column] = scroll,
+            Message::BoardScrolled(scroll) => board.board_scroll = scroll,
+            Message::MenuOpened(id, position) => {
+                // Not in the middle of dragging a card.
+                if !board.is_pressed() {
+                    board.menu = Some((id, position));
+                    board.selected = Some(id);
+                }
+            }
+            Message::MenuClosed => board.menu = None,
+            Message::Open(id) => {
+                board.menu = None;
+                return self.open_ticket(id);
+            }
+            Message::MoveTo(id, status) => {
+                board.menu = None;
+                return self.move_ticket_to(id, status);
+            }
+            Message::AskDelete(id) => {
+                board.menu = None;
+                self.ask_delete_ticket_on_board(id);
+            }
+        }
+        Task::none()
+    }
+
+    pub(super) fn board_key_pressed(&mut self, input: &KeyInput) -> Task<super::Message> {
+        let size = self.window_size;
+        let Some(board) = self.board_mut() else {
+            return Task::none();
+        };
+        // An open menu takes every key, and Escape closes it.
+        if board.menu.is_some() {
+            if input.is_named(key::Named::Escape) {
+                board.menu = None;
+            }
+            return Task::none();
+        }
+        if input.is_command() && input.is_char('f') || !input.captured && input.types("/") {
+            board.search_visible = true;
+            return operation::focus(SEARCH_INPUT);
+        }
+        // Also when the search field took it, as Escape there ends the search.
+        if input.is_named(key::Named::Escape) {
+            if board.search_visible {
+                board.hide_search();
+            }
+            return Task::none();
+        }
+        if input.captured {
+            return Task::none();
+        }
+        let selected = board.selected;
+        if input.is_activate() {
+            if let Some(id) = selected {
+                return self.open_ticket(id);
+            }
+        } else if input.is_command() && input.is_char('n') {
+            let column = selected.and_then(|id| board.locate(id));
+            if let Some((column, _)) = column {
+                return self.new_ticket(Status::ALL[column]);
+            }
+        } else if let Some(direction) = input.direction() {
+            if input.is_command() {
+                // Stopped even at the board's edges, so the selection stays on the card.
+                if let Some(id) = selected {
+                    return self.move_ticket_by_key(id, direction);
+                }
+            } else if input.is_plain() {
+                let next = if selected.is_some() {
+                    board.next_card(direction)
+                } else {
+                    board.first_card()
+                };
+                if let Some((_, id)) = next {
+                    board.selected = Some(id);
+                    return board.scroll_to_card(id, size.height, size.width);
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn move_ticket_by_key(&mut self, id: i64, direction: Direction) -> Task<super::Message> {
+        let Some((status, index)) = self
+            .board
+            .as_ref()
+            .and_then(|b| b.move_target(id, direction))
+        else {
+            return Task::none();
+        };
+        self.move_ticket(id, status, index);
+        let size = self.window_size;
+        match &self.board {
+            Some(board) => board.scroll_to_card(id, size.height, size.width),
+            None => Task::none(),
+        }
+    }
+
+    /// Moves the ticket `id` to the top of the `status` column, from its menu.
+    fn move_ticket_to(&mut self, id: i64, status: Status) -> Task<super::Message> {
+        self.move_ticket(id, status, 0);
+        let size = self.window_size;
+        match &self.board {
+            Some(board) => board.scroll_to_card(id, size.height, size.width),
+            None => Task::none(),
+        }
+    }
+
+    pub(super) fn move_ticket(&mut self, id: i64, status: Status, index: usize) {
+        if let Err(e) = self.store.move_ticket(id, status, index) {
+            self.toast(format!("Could not move ticket: {e}"));
+        }
+        self.refresh_board();
+    }
+
+    pub(super) fn open_ticket(&mut self, id: i64) -> Task<super::Message> {
+        match self.store.get(id) {
+            Ok(ticket) => {
+                if let Some(board) = self.board_mut() {
+                    board.selected = Some(id);
+                }
+                self.dialog = Some(Dialog::Ticket(TicketDialog::existing(ticket)));
+            }
+            Err(e) => {
+                self.toast(e.to_string());
+                self.refresh_board();
+            }
+        }
+        Task::none()
+    }
+
+    fn new_ticket(&mut self, status: Status) -> Task<super::Message> {
+        let (dialog, task) = TicketDialog::new_ticket(status);
+        self.dialog = Some(Dialog::Ticket(dialog));
+        task
+    }
+
+    /// Creates a ticket at the top of the `status` column, and scrolls the column there.
+    pub(super) fn create_ticket(
+        &mut self,
         status: Status,
         title: &str,
         details: &str,
-    ) -> Result<Ticket, String> {
+    ) -> Result<(Ticket, Task<super::Message>), String> {
+        let project = self
+            .board
+            .as_ref()
+            .map(|b| b.project.id)
+            .ok_or("No board is open")?;
         let ticket = self
             .store
-            .borrow_mut()
-            .create_ticket(self.project.id, status, title, details)
+            .create_ticket(project, status, title, details)
             .map_err(|e| e.to_string())?;
-        self.refresh();
-        if let Some(column) = self.columns.iter().find(|c| c.status == status) {
-            column.scroller.vadjustment().set_value(0.0);
-        }
-        Ok(ticket)
+        self.refresh_board();
+        let column = Status::ALL.iter().position(|&s| s == status).unwrap_or(0);
+        let scroll = operation::snap_to(
+            column_scroller(column),
+            RelativeOffset {
+                x: None,
+                y: Some(0.0),
+            },
+        );
+        Ok((ticket, scroll))
     }
 
-    pub fn update_ticket(
-        self: &Rc<Self>,
+    pub(super) fn update_ticket(
+        &mut self,
         id: i64,
         title: &str,
         details: &str,
     ) -> Result<Ticket, String> {
-        let ticket = self
+        let result = self
             .store
-            .borrow_mut()
             .update_ticket(id, title, details)
-            .map_err(|e| e.to_string())?;
-        self.refresh();
-        Ok(ticket)
-    }
-
-    /// Archives tickets that are due first, so the list is up to date.
-    pub fn list_archived_tickets(&self) -> Result<Vec<Ticket>, String> {
-        let mut store = self.store.borrow_mut();
-        store
-            .archive_completed(Utc::now())
-            .map_err(|e| e.to_string())?;
-        store
-            .list_archived_tickets(self.project.id)
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn unarchive_ticket(self: &Rc<Self>, id: i64) -> Result<Ticket, String> {
-        let result = self
-            .store
-            .borrow_mut()
-            .unarchive_ticket(id)
             .map_err(|e| e.to_string());
-        self.refresh();
+        self.refresh_board();
         result
     }
 
-    pub fn list_deleted_tickets(&self) -> Result<Vec<Ticket>, String> {
-        self.store
-            .borrow()
-            .list_deleted_tickets(self.project.id)
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn restore_ticket(self: &Rc<Self>, id: i64) -> Result<Ticket, String> {
-        let result = self
-            .store
-            .borrow_mut()
-            .restore_ticket(id)
-            .map_err(|e| e.to_string());
-        self.refresh();
+    pub(super) fn delete_ticket(&mut self, id: i64) -> Result<(), String> {
+        let result = self.store.delete_ticket(id).map_err(|e| e.to_string());
+        self.refresh_board();
         result
     }
 
-    /// Erases a deleted ticket. It isn't on the board, so there is nothing to refresh.
-    pub fn purge_ticket(&self, id: i64) -> Result<(), String> {
-        self.store
-            .borrow_mut()
-            .purge_ticket(id)
-            .map_err(|e| e.to_string())
+    fn ask_delete_ticket_on_board(&mut self, id: i64) {
+        let Some(ticket) = self
+            .board
+            .as_ref()
+            .and_then(|b| b.tickets.iter().find(|t| t.id == id))
+        else {
+            return;
+        };
+        self.ask(
+            "Delete ticket?",
+            format!("“{}” will be removed from the board.", ticket.title),
+            "Delete",
+            AlertAction::DeleteTicket(id),
+        );
     }
 
-    pub fn delete_ticket(self: &Rc<Self>, id: i64) -> Result<(), String> {
-        let result = self
-            .store
-            .borrow_mut()
-            .delete_ticket(id)
-            .map_err(|e| e.to_string());
-        self.refresh();
-        result
+    fn show_archived_tickets(&mut self) {
+        self.screen = Screen::ArchivedTickets;
+        self.reload_trash();
     }
-}
 
-/// The direction an arrow key moves the focus between cards.
-fn direction(key: gdk::Key) -> Option<gtk::DirectionType> {
-    match key {
-        gdk::Key::Up | gdk::Key::KP_Up => Some(gtk::DirectionType::Up),
-        gdk::Key::Down | gdk::Key::KP_Down => Some(gtk::DirectionType::Down),
-        gdk::Key::Left | gdk::Key::KP_Left => Some(gtk::DirectionType::Left),
-        gdk::Key::Right | gdk::Key::KP_Right => Some(gtk::DirectionType::Right),
-        _ => None,
+    fn show_deleted_tickets(&mut self) {
+        self.screen = Screen::DeletedTickets;
+        self.reload_trash();
     }
 }
 
@@ -956,22 +992,42 @@ fn truncate(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Board, truncate};
-    use crate::model::{Status, Ticket};
+    use super::{Board, Direction, Status, Target, truncate};
+    use crate::model::{Project, Ticket};
 
-    #[test]
-    fn search_is_case_insensitive_substring_of_title_or_details() {
+    fn ticket(id: i64, status: Status, title: &str) -> Ticket {
         let now = chrono::Utc::now();
-        let ticket = Ticket {
-            id: 1,
-            title: "Set up CI Pipeline".into(),
-            details: "Run `clippy` on every push".into(),
-            status: Status::Backlog,
+        Ticket {
+            id,
+            title: title.into(),
+            details: String::new(),
+            status,
             created_at: now,
             updated_at: now,
             completed_at: None,
             archived_at: None,
-        };
+        }
+    }
+
+    /// A board with tickets 1–3 in Backlog and 4 in Ready.
+    fn board() -> Board {
+        let mut board = Board::new(Project {
+            id: 1,
+            name: "P".into(),
+        });
+        board.tickets = vec![
+            ticket(1, Status::Backlog, "one"),
+            ticket(2, Status::Backlog, "two"),
+            ticket(3, Status::Backlog, "three"),
+            ticket(4, Status::Ready, "four"),
+        ];
+        board
+    }
+
+    #[test]
+    fn search_is_case_insensitive_substring_of_title_or_details() {
+        let mut ticket = ticket(1, Status::Backlog, "Set up CI Pipeline");
+        ticket.details = "Run `clippy` on every push".into();
         assert!(Board::matches(&ticket, "ci pipe"));
         assert!(Board::matches(&ticket, "clippy"));
         assert!(
@@ -990,5 +1046,59 @@ mod tests {
         assert_eq!(cut.chars().count(), 90);
         assert!(cut.ends_with('…'));
         assert_eq!(truncate("abc def", 5), "abc…");
+    }
+
+    #[test]
+    fn arrows_move_between_shown_cards() {
+        let mut board = board();
+        board.selected = Some(3);
+        assert_eq!(board.next_card(Direction::Up), Some((0, 2)));
+        assert_eq!(board.next_card(Direction::Down), None);
+        assert_eq!(
+            board.next_card(Direction::Right),
+            Some((1, 4)),
+            "the last card is closest"
+        );
+        board.search = "o".into();
+        board.selected = Some(2);
+        assert_eq!(board.next_card(Direction::Down), None, "three is hidden");
+        assert_eq!(board.next_card(Direction::Right), Some((1, 4)));
+    }
+
+    #[test]
+    fn keys_move_tickets_past_shown_cards() {
+        let mut board = board();
+        assert_eq!(
+            board.move_target(1, Direction::Down),
+            Some((Status::Backlog, 1))
+        );
+        assert_eq!(board.move_target(1, Direction::Up), None);
+        assert_eq!(
+            board.move_target(2, Direction::Right),
+            Some((Status::Ready, 1))
+        );
+        board.search = "t".into();
+        assert_eq!(
+            board.move_target(2, Direction::Down),
+            Some((Status::Backlog, 2))
+        );
+    }
+
+    #[test]
+    fn drops_land_by_the_card_under_the_pointer() {
+        let board = board();
+        assert_eq!(board.drop_index(0, 1, Some(Target::Card(3, true))), 1);
+        assert_eq!(board.drop_index(0, 1, Some(Target::Card(3, false))), 2);
+        assert_eq!(
+            board.drop_index(0, 2, Some(Target::Card(2, true))),
+            1,
+            "stays put"
+        );
+        assert_eq!(board.drop_index(1, 1, Some(Target::Top(1))), 0);
+        assert_eq!(
+            board.drop_index(1, 1, None),
+            1,
+            "empty space below the cards"
+        );
     }
 }
