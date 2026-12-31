@@ -15,7 +15,7 @@ use super::context_menu::{Menu, context_area};
 use super::scroll;
 use super::ticket_dialog::TicketDialog;
 use super::{
-    AlertAction, App, Dialog, Direction, KeyInput, Screen, back_button, header_bar, style,
+    AlertAction, App, Dialog, Direction, KeyInput, Screen, back_button, page_header_bar, style,
 };
 use crate::db::Store;
 use crate::model::{Project, Status, Ticket};
@@ -127,7 +127,7 @@ pub struct Board {
     /// Heights of the cards that have been laid out, for scrolling to them.
     card_heights: HashMap<i64, f32>,
     column_scroll: [Scroll; Status::ALL.len()],
-    board_scroll: Scroll,
+    horizontal_scroll: Scroll,
     /// The card whose menu is open, and where in the window it opened.
     menu: Option<(i64, Point)>,
 }
@@ -145,7 +145,7 @@ impl Board {
             hover_column: None,
             card_heights: HashMap::new(),
             column_scroll: Default::default(),
-            board_scroll: Scroll::default(),
+            horizontal_scroll: Scroll::default(),
             menu: None,
         }
     }
@@ -407,9 +407,10 @@ impl Board {
                 },
             ));
         } else {
+            #[expect(clippy::cast_precision_loss, reason = "one of the few columns")]
             let left = BOARD_PADDING + column as f32 * (COLUMN_WIDTH + COLUMN_SPACING);
             let right = left + COLUMN_WIDTH;
-            let Scroll { offset, size } = self.board_scroll;
+            let Scroll { offset, size } = self.horizontal_scroll;
             let width = size.unwrap_or(window_width);
             let x = if left - BOARD_PADDING < offset {
                 Some(left - BOARD_PADDING)
@@ -470,7 +471,7 @@ impl Board {
             .padding([6, 12])
             .style(style::flat_destructive)
             .on_press(Message::ShowDeleted.into());
-        let header = header_bar(
+        let header = page_header_bar(
             back_button("Back to Projects"),
             text(&self.project.name).font(style::BOLD),
             row![archived, deleted].spacing(4),
@@ -566,10 +567,10 @@ impl Board {
                 .on_exit(Message::Unhovered(Target::Top(index)).into());
         }
 
-        let marker = self.marker(index);
+        let drop_marker = self.marker(index);
         let cards = column(shown.iter().map(|&i| {
             let ticket = tickets[i];
-            let marked = marker
+            let marked = drop_marker
                 .filter(|&(id, _)| id == ticket.id)
                 .map(|(_, above)| above);
             self.card_view(ticket, marked, tracking)
@@ -767,7 +768,7 @@ impl App {
                 board.card_heights.insert(id, height);
             }
             Message::ColumnScrolled(column, scroll) => board.column_scroll[column] = scroll,
-            Message::BoardScrolled(scroll) => board.board_scroll = scroll,
+            Message::BoardScrolled(scroll) => board.horizontal_scroll = scroll,
             Message::MenuOpened(id, position) => {
                 // Not in the middle of dragging a card.
                 if !board.is_pressed() {

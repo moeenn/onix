@@ -3,6 +3,7 @@
 
 mod board;
 mod context_menu;
+mod decorations;
 mod markdown_input;
 mod markdown_view;
 mod projects;
@@ -23,6 +24,7 @@ use iced::{Element, Event, Fill, Point, Size, Subscription, Task, event, mouse, 
 use crate::db::Store;
 use crate::model::{Project, Ticket};
 use board::Board;
+use decorations::Decorations;
 use projects::ProjectDialog;
 use ticket_dialog::TicketDialog;
 use trash::PreviewDialog;
@@ -45,6 +47,7 @@ pub fn run(store: Store) -> iced::Result {
     .window(window::Settings {
         size: DEFAULT_SIZE,
         min_size: Some(Size::new(600.0, 400.0)),
+        decorations: false,
         platform_specific: window::settings::PlatformSpecific {
             application_id: APP_ID.to_owned(),
             ..Default::default()
@@ -81,7 +84,7 @@ struct Alert {
     action: AlertAction,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum AlertAction {
     DeleteProject(i64),
     PurgeProject(i64),
@@ -186,6 +189,7 @@ pub enum Message {
     Board(board::Message),
     Ticket(ticket_dialog::Message),
     Trash(trash::Message),
+    Window(decorations::Message),
 }
 
 pub struct App {
@@ -203,6 +207,7 @@ pub struct App {
     alert: Option<Alert>,
     toast: Option<Toast>,
     window_size: Size,
+    decorations: Decorations,
 }
 
 impl App {
@@ -219,6 +224,7 @@ impl App {
             alert: None,
             toast: None,
             window_size: DEFAULT_SIZE,
+            decorations: Decorations::default(),
         };
         app.refresh_projects();
         app
@@ -248,14 +254,17 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Key(input) => return self.key_pressed(input),
+            Message::Key(input) => return self.key_pressed(&input),
             Message::CursorMoved(position) => {
                 if let Some(board) = &mut self.board {
                     board.cursor_moved(position);
                 }
             }
             Message::MouseReleased => return self.mouse_released(),
-            Message::WindowResized(size) => self.window_size = size,
+            Message::WindowResized(size) => {
+                self.window_size = size;
+                return self.decorations.update(decorations::Message::Resized);
+            }
             Message::Tick(now) => {
                 if self.toast.as_ref().is_some_and(|toast| toast.until <= now) {
                     self.toast = None;
@@ -274,6 +283,7 @@ impl App {
             Message::Board(message) => return self.update_board(message),
             Message::Ticket(message) => return self.update_ticket_dialog(message),
             Message::Trash(message) => return self.update_trash(message),
+            Message::Window(message) => return self.decorations.update(message),
         }
         Task::none()
     }
@@ -331,7 +341,7 @@ impl App {
         }
     }
 
-    fn key_pressed(&mut self, input: KeyInput) -> Task<Message> {
+    fn key_pressed(&mut self, input: &KeyInput) -> Task<Message> {
         if self.alert.is_some() {
             // Like the alerts' default response, Enter cancels too.
             if input.is_named(key::Named::Escape)
@@ -343,32 +353,26 @@ impl App {
         }
         if let Some(dialog) = &self.dialog {
             return match dialog {
-                Dialog::Project(_) => {
+                Dialog::Project(_) | Dialog::Preview(_) => {
                     if input.is_named(key::Named::Escape) {
                         self.dialog = None;
                     }
                     Task::none()
                 }
-                Dialog::Ticket(_) => self.ticket_key_pressed(&input),
-                Dialog::Preview(_) => {
-                    if input.is_named(key::Named::Escape) {
-                        self.dialog = None;
-                    }
-                    Task::none()
-                }
+                Dialog::Ticket(_) => self.ticket_key_pressed(input),
             };
         }
         let alt_left = input.modifiers.alt()
             && !input.modifiers.command()
             && input.is_named(key::Named::ArrowLeft);
         match self.screen {
-            Screen::Projects => self.projects_key_pressed(&input),
+            Screen::Projects => self.projects_key_pressed(input),
             Screen::Board => {
                 if alt_left {
                     self.back();
                     return Task::none();
                 }
-                self.board_key_pressed(&input)
+                self.board_key_pressed(input)
             }
             Screen::DeletedProjects | Screen::ArchivedTickets | Screen::DeletedTickets => {
                 if alt_left || input.is_named(key::Named::Escape) && !input.captured {
@@ -468,6 +472,9 @@ impl App {
                 .padding(24),
             );
         }
+        if let Some(handles) = self.decorations.resize_handles() {
+            layers = layers.push(handles);
+        }
         layers.into()
     }
 }
@@ -534,6 +541,18 @@ fn header_bar<'a>(
         .into()
 }
 
+/// A page's header bar, which is also the window's title bar.
+fn page_header_bar<'a>(
+    start: impl Into<Element<'a, Message>>,
+    title: impl Into<Element<'a, Message>>,
+    end: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let end = row![end.into(), decorations::window_buttons()]
+        .spacing(8)
+        .align_y(iced::Center);
+    decorations::title_bar(header_bar(start, title, end))
+}
+
 fn title_text(title: &str) -> Element<'_, Message> {
     text(title).font(style::BOLD).into()
 }
@@ -551,7 +570,7 @@ fn title_with_subtitle<'a>(title: &'a str, subtitle: &'a str) -> Element<'a, Mes
 }
 
 /// The back button of pages pushed on top of another.
-fn back_button<'a>(tooltip: &'a str) -> Element<'a, Message> {
+fn back_button(tooltip: &str) -> Element<'_, Message> {
     iced::widget::tooltip(
         button(text("‹").size(22).line_height(1.0))
             .padding([2, 12])

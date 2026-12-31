@@ -178,9 +178,7 @@ fn config_dir() -> PathBuf {
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .unwrap_or_else(|| {
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_default();
+            let home = std::env::var_os("HOME").map_or_default(PathBuf::from);
             home.join(".config")
         })
 }
@@ -591,7 +589,12 @@ impl Store {
         {
             let mut stmt = tx.prepare("UPDATE tickets SET position = ?2 WHERE id = ?1")?;
             for (position, ticket_id) in order.iter().enumerate() {
-                stmt.execute(params![ticket_id, position as i64])?;
+                #[expect(
+                    clippy::cast_possible_wrap,
+                    reason = "a column holds far fewer than i64::MAX tickets"
+                )]
+                let position = position as i64;
+                stmt.execute(params![ticket_id, position])?;
             }
         }
         tx.commit()?;

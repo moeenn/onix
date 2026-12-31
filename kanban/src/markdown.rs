@@ -9,6 +9,10 @@ const CODE_GAP: &str = "\u{202F}";
 
 /// How a run of inline text is drawn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent text attributes that combine freely"
+)]
 pub struct Style {
     pub bold: bool,
     pub italic: bool,

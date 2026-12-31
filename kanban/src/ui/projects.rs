@@ -10,8 +10,8 @@ use iced::{Element, Fill, Task};
 use super::board::{Board, CARD_WIDTH};
 use super::scroll;
 use super::{
-    AlertAction, App, Dialog, Direction, KeyInput, Screen, empty_page, header_bar, style,
-    title_text,
+    AlertAction, App, Dialog, Direction, KeyInput, Screen, empty_page, header_bar, page_header_bar,
+    style, title_text,
 };
 use crate::model::Project;
 
@@ -119,7 +119,7 @@ impl App {
     }
 
     fn open_project_dialog(&mut self, project: Option<Project>) -> Task<super::Message> {
-        let name = project.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        let name = project.as_ref().map_or_default(|p| p.name.clone());
         self.dialog = Some(Dialog::Project(ProjectDialog { project, name }));
         Task::batch([
             operation::focus(NAME_INPUT),
@@ -202,7 +202,13 @@ impl App {
     /// How many cards fit in a row of the grid.
     fn grid_columns(&self) -> usize {
         let available = self.window_size.width - 2.0 * GRID_PADDING + GRID_SPACING;
-        ((available / (CARD_WIDTH + GRID_SPACING)) as usize).clamp(1, MAX_COLUMNS)
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "rounds down on purpose, and a negative width saturates to 0"
+        )]
+        let fit = (available / (CARD_WIDTH + GRID_SPACING)) as usize;
+        fit.clamp(1, MAX_COLUMNS)
     }
 
     fn move_project_selection(&mut self, direction: Direction) {
@@ -241,7 +247,7 @@ impl App {
             .padding([6, 14])
             .style(style::flat_destructive)
             .on_press(Message::ShowDeleted.into());
-        let header = header_bar(new_button, title_text("Projects"), deleted_button);
+        let header = page_header_bar(new_button, title_text("Projects"), deleted_button);
 
         let content: Element<'_, super::Message> = if self.projects.is_empty() {
             let new_button = button("New Project")
@@ -266,8 +272,10 @@ impl App {
                 let mut cards = row![].spacing(GRID_SPACING);
                 for (i, project) in projects.iter().enumerate() {
                     let index = row_index * columns + i;
-                    cards = cards
-                        .push(self.project_card(project, self.selected_project == Some(index)));
+                    cards = cards.push(Self::project_card(
+                        project,
+                        self.selected_project == Some(index),
+                    ));
                 }
                 for _ in projects.len()..columns {
                     cards = cards.push(space().width(Fill));
@@ -279,11 +287,7 @@ impl App {
         column![header, content].into()
     }
 
-    fn project_card<'a>(
-        &self,
-        project: &'a Project,
-        selected: bool,
-    ) -> Element<'a, super::Message> {
+    fn project_card(project: &Project, selected: bool) -> Element<'_, super::Message> {
         let name = text(&project.name).size(17).width(Fill);
         let card = button(row![name, space().width(130)].align_y(iced::Center))
             .padding([16, 16])

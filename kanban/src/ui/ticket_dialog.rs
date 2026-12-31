@@ -102,8 +102,7 @@ impl TicketDialog {
     fn original_content(&self) -> (String, String) {
         self.ticket
             .as_ref()
-            .map(|t| (t.title.clone(), t.details.clone()))
-            .unwrap_or_default()
+            .map_or_default(|t| (t.title.clone(), t.details.clone()))
     }
 
     fn edited_content(&self) -> (String, String) {
@@ -128,54 +127,51 @@ impl TicketDialog {
 
     pub fn view(&self) -> Element<'_, super::Message> {
         let title = self.dialog_title();
-        let (header, body) = match (&self.ticket, self.editing) {
-            (Some(ticket), false) => {
-                let delete = with_tooltip(
-                    button("Delete")
-                        .padding([6, 14])
-                        .style(style::destructive)
-                        .on_press(Message::AskDelete.into()),
-                    "Delete ticket (Delete)",
-                );
-                let edit = with_tooltip(
-                    button("Edit")
-                        .padding([6, 14])
-                        .style(style::regular)
-                        .on_press(Message::Edit.into()),
-                    "Edit (E)",
-                );
-                let close = button(text("✕").size(14))
-                    .padding([6, 10])
-                    .style(style::flat)
-                    .on_press(super::Message::CloseDialog);
-                let on_task: OnTaskToggled =
-                    Some(|marker, checked| Message::TaskToggled(marker, checked).into());
-                (
-                    header_bar(
-                        delete,
-                        text(title).font(style::BOLD),
-                        row![edit, close].spacing(6),
-                    ),
-                    ticket_body(ticket, &self.blocks, on_task),
-                )
-            }
-            _ => {
-                let cancel = button("Cancel")
+        let (header, body) = if let (Some(ticket), false) = (&self.ticket, self.editing) {
+            let delete = with_tooltip(
+                button("Delete")
+                    .padding([6, 14])
+                    .style(style::destructive)
+                    .on_press(Message::AskDelete.into()),
+                "Delete ticket (Delete)",
+            );
+            let edit = with_tooltip(
+                button("Edit")
                     .padding([6, 14])
                     .style(style::regular)
-                    .on_press(Message::Cancel.into());
-                let save = with_tooltip(
-                    button("Save")
-                        .padding([6, 14])
-                        .style(style::suggested)
-                        .on_press_maybe(self.can_save().then_some(Message::Save.into())),
-                    "Save (Ctrl+S)",
-                );
-                (
-                    header_bar(cancel, text(title).font(style::BOLD), save),
-                    self.editor(),
-                )
-            }
+                    .on_press(Message::Edit.into()),
+                "Edit (E)",
+            );
+            let close = button(text("✕").size(14))
+                .padding([6, 10])
+                .style(style::flat)
+                .on_press(super::Message::CloseDialog);
+            let on_task: OnTaskToggled =
+                Some(|marker, checked| Message::TaskToggled(marker, checked).into());
+            (
+                header_bar(
+                    delete,
+                    text(title).font(style::BOLD),
+                    row![edit, close].spacing(6),
+                ),
+                ticket_body(ticket, &self.blocks, on_task),
+            )
+        } else {
+            let cancel = button("Cancel")
+                .padding([6, 14])
+                .style(style::regular)
+                .on_press(Message::Cancel.into());
+            let save = with_tooltip(
+                button("Save")
+                    .padding([6, 14])
+                    .style(style::suggested)
+                    .on_press_maybe(self.can_save().then_some(Message::Save.into())),
+                "Save (Ctrl+S)",
+            );
+            (
+                header_bar(cancel, text(title).font(style::BOLD), save),
+                self.editor(),
+            )
         };
         dialog_frame(column![header, body].into())
     }
@@ -260,10 +256,11 @@ pub fn ticket_body<'a>(
     )
     .padding([4, 10])
     .style(style::status_pill(ticket.status));
-    let mut dates = format!("Created {}", format_time(ticket.created_at));
-    if let Some(completed_at) = ticket.completed_at {
-        dates.push_str(&format!(" · Completed {}", format_time(completed_at)));
-    }
+    let created = format!("Created {}", format_time(ticket.created_at));
+    let dates = match ticket.completed_at {
+        Some(completed_at) => format!("{created} · Completed {}", format_time(completed_at)),
+        None => created,
+    };
     let meta = row![
         pill,
         space::horizontal(),

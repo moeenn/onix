@@ -356,6 +356,34 @@ pub fn flat_destructive(theme: &Theme, status: button::Status) -> button::Style 
     }
 }
 
+/// The round minimize, maximize and close buttons at the end of the title bar.
+pub fn window_button(theme: &Theme, status: button::Status) -> button::Style {
+    button::Style {
+        border: Border::default().rounded(999),
+        ..regular(theme, status)
+    }
+}
+
+/// The filled shapes drawn on the window buttons.
+pub fn window_button_icon(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(adwaita::WINDOW_FG.into()),
+        ..container::Style::default()
+    }
+}
+
+/// The outlined shapes drawn on the window buttons.
+pub fn window_button_outline(_theme: &Theme) -> container::Style {
+    container::Style {
+        border: Border {
+            color: adwaita::WINDOW_FG,
+            width: 1.5,
+            radius: 1.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 /// A regular button, with a background of its own.
 pub fn regular(_theme: &Theme, status: button::Status) -> button::Style {
     let background = match status {

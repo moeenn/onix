@@ -107,23 +107,22 @@ pub fn assist(content: &mut Content, assist: Assist) {
         Assist::Space => end_bullet_pair(&text, selection),
         Assist::Char(c) => type_paired(&text, selection, c),
     };
-    match change {
-        Some(change) => apply(content, &text, change),
-        None => {
-            let edit = match assist {
-                Assist::Enter => Edit::Enter,
-                Assist::Backspace => Edit::Backspace,
-                Assist::DeleteWord => {
-                    content.perform(Action::Select(text_editor::Motion::WordLeft));
-                    Edit::Backspace
-                }
-                Assist::Space => Edit::Insert(' '),
-                Assist::Char(c) => Edit::Insert(c),
-                Assist::Tab | Assist::ShiftTab => return,
-            };
-            content.perform(Action::Edit(edit));
-        }
+    if let Some(change) = change {
+        apply(content, &text, change);
+        return;
     }
+    let edit = match assist {
+        Assist::Enter => Edit::Enter,
+        Assist::Backspace => Edit::Backspace,
+        Assist::DeleteWord => {
+            content.perform(Action::Select(text_editor::Motion::WordLeft));
+            Edit::Backspace
+        }
+        Assist::Space => Edit::Insert(' '),
+        Assist::Char(c) => Edit::Insert(c),
+        Assist::Tab | Assist::ShiftTab => return,
+    };
+    content.perform(Action::Edit(edit));
 }
 
 /// Pastes `pasted` with surrounding whitespace trimmed, replacing the selection.
@@ -349,19 +348,23 @@ fn edit_lines(
         if i + 1 < starts.len() {
             with.push_str(&text[end..starts[i + 1]]);
         }
-        shifts.push((start, remove, insert.len() as isize - remove as isize));
+        shifts.push((
+            start,
+            remove,
+            insert.len().cast_signed() - remove.cast_signed(),
+        ));
     }
     let moved = |offset: usize| {
-        let mut moved = offset as isize;
+        let mut moved = offset.cast_signed();
         for &(start, remove, shift) in &shifts {
             if offset >= start + remove {
                 moved += shift;
             } else if offset >= start {
                 // Inside the removed indentation: to where the line's text now starts.
-                moved += start as isize - offset as isize;
+                moved += start.cast_signed() - offset.cast_signed();
             }
         }
-        moved.max(0) as usize
+        moved.max(0).cast_unsigned()
     };
     Change {
         replace: first..last_end,

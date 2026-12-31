@@ -45,10 +45,9 @@ fn blocks_view(blocks: &[Block], on_task_toggled: OnTaskToggled) -> Element<'_, 
     let mut previous: Option<&Block> = None;
     for block in blocks {
         let gap = match (previous, block) {
-            (None, _) => 0.0,
+            // After a space, the space already stands in for the gap.
+            (None | Some(Block::Space(_)), _) => 0.0,
             (Some(Block::Heading(..)), _) => GAP_AFTER_HEADING,
-            // The space already stands in for the gap.
-            (Some(Block::Space(_)), _) => 0.0,
             (Some(_), Block::Heading(..)) => GAP_BEFORE_HEADING,
             _ => GAP_BETWEEN_BLOCKS,
         };
@@ -115,9 +114,11 @@ fn block_view(block: &Block, on_task_toggled: OnTaskToggled) -> Element<'_, Mess
             .into(),
         Block::Rule => rule::horizontal(1).into(),
         // Empty lines of text, so the space matches the text's line height.
-        Block::Space(lines) => space()
-            .height(*lines as f32 * TEXT_SIZE * LINE_HEIGHT)
-            .into(),
+        Block::Space(lines) => {
+            #[expect(clippy::cast_precision_loss, reason = "a handful of lines")]
+            let height = *lines as f32 * TEXT_SIZE * LINE_HEIGHT;
+            space().height(height).into()
+        }
     }
 }
 
@@ -222,6 +223,7 @@ fn list(
     }
     .max(2);
     let has_tasks = items.iter().any(|item| item.task.is_some());
+    #[expect(clippy::cast_precision_loss, reason = "a few digits")]
     let gutter_width =
         (gutter_chars as f32 * DIGIT_WIDTH).max(if has_tasks { CHECKBOX_SIZE + 4.0 } else { 0.0 });
     // Puts a checkbox in the middle of the item's first line of text.

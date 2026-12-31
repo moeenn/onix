@@ -9,8 +9,8 @@ use iced::{Element, Fill, Length, Task};
 use super::scroll;
 use super::ticket_dialog::{dialog_frame, ticket_body};
 use super::{
-    AlertAction, App, Dialog, Screen, back_button, empty_page, format_time, header_bar, style,
-    title_text, title_with_subtitle,
+    AlertAction, App, Dialog, Screen, back_button, empty_page, format_time, header_bar,
+    page_header_bar, style, title_text, title_with_subtitle,
 };
 use crate::markdown::{self, Block};
 use crate::model::{Project, Ticket};
@@ -192,7 +192,7 @@ impl App {
     }
 
     pub(super) fn deleted_projects_view(&self) -> Element<'_, super::Message> {
-        let header = header_bar(
+        let header = page_header_bar(
             back_button("Back to Projects"),
             title_text("Deleted Projects"),
             space(),
@@ -240,7 +240,7 @@ impl App {
         } else {
             "Deleted Tickets"
         };
-        let header = header_bar(
+        let header = page_header_bar(
             back_button("Back to Board"),
             title_with_subtitle(title, project),
             space(),
@@ -285,7 +285,7 @@ impl App {
         ];
         rows.extend(self.trash.iter().map(|ticket| {
             let info = if archived {
-                ticket.completed_at.map(format_time).unwrap_or_default()
+                ticket.completed_at.map_or_default(format_time)
             } else {
                 // `label` is the capitalized form ("In-Progress"), not the stored "in-progress".
                 ticket.status.label().to_owned()
@@ -316,11 +316,7 @@ impl App {
 }
 
 /// Restore and delete buttons for a row.
-fn actions<'a>(
-    restore: Message,
-    delete_label: &'a str,
-    delete: Message,
-) -> Element<'a, super::Message> {
+fn actions(restore: Message, delete_label: &str, delete: Message) -> Element<'_, super::Message> {
     row![
         button(text("Restore").size(style::CAPTION_SIZE + 1.0))
             .padding([5, 12])
