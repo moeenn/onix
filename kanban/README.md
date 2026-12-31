@@ -20,3 +20,7 @@ $ ./target/release/onix-kanban
 $ ./install.sh
 ```
 
+## Todo
+
+- [x] Scrolling lags, make it smooth
+- [x] client-side decoration glitches and changes color. fix it.
